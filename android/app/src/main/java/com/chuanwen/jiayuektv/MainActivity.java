@@ -1464,7 +1464,7 @@ public class MainActivity extends AppCompatActivity {
 
     private org.json.JSONObject currentMicSink() {
         if (micSinks == null || micSinks.length() == 0) return null;
-        int idx = Math.floorMod(micSinkIdx, micSinks.length());
+        int idx = ((micSinkIdx % micSinks.length()) + micSinks.length()) % micSinks.length();
         return micSinks.optJSONObject(idx);
     }
 
