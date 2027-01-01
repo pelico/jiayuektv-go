@@ -171,3 +171,82 @@ func TestWorksUploadMixAndServe(t *testing.T) {
 		t.Fatalf("delete status=%d", wd.Code)
 	}
 }
+
+func buildUploadReq(t *testing.T, wk *Works, songID string, wavBytes []byte) (*httptest.ResponseRecorder, int) {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("song_id", songID)
+	fw, err := mw.CreateFormFile("audio", "v.wav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write(wavBytes)
+	mw.Close()
+	r := httptest.NewRequest("POST", "/api/works", &body)
+	r.Header.Set("Content-Type", mw.FormDataContentType())
+	w := httptest.NewRecorder()
+	wk.HandleUpload(w, r)
+	return w, w.Code
+}
+
+// TestWorksUploadBodyAndQuotaLimits 验证上传限制：单文件超限返回 413，目录总配额满返回 507 且不覆盖已有作品。
+func TestWorksUploadBodyAndQuotaLimits(t *testing.T) {
+	dir := t.TempDir()
+	if err := db.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer db.DB.Close()
+
+	songFile := filepath.Join(dir, "song.mp4")
+	_ = os.WriteFile(songFile, []byte("x"), 0o644)
+	if _, err := db.DB.Exec("INSERT INTO songs (id, filename, filepath, title, artist) VALUES (1, 'a.mp4', ?, '测试歌', '歌手')", songFile); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeDir := t.TempDir()
+	script := "#!/bin/sh\nfor last; do :; done\necho fakeaudio > \"$last\"\n"
+	ffPath := filepath.Join(fakeDir, "ffmpeg")
+	if err := os.WriteFile(ffPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FFMPEG_PATH", ffPath)
+
+	wavPath := filepath.Join(dir, "v.wav")
+	writeTestWAV(wavPath, 2) // 32kHz*16bit*mono 2s ≈ 128KB
+	wavData, err := os.ReadFile(wavPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) 单次请求体超限 -> 413
+	oldMax := MaxUploadBodyBytes
+	MaxUploadBodyBytes = int64(len(wavData)) / 2
+	defer func() { MaxUploadBodyBytes = oldMax }()
+
+	wk := &Works{Dir: filepath.Join(dir, "works")}
+	if w, code := buildUploadReq(t, wk, "1", wavData); code != 413 {
+		t.Fatalf("请求体超限应返回 413，实际 %d body=%s", code, w.Body.String())
+	}
+	MaxUploadBodyBytes = oldMax
+
+	// 2) 总配额限制：配额 = 1.5 份录音大小 -> 第一次成功，第二次因空间不足返回 507。
+	wk.MaxTotalBytes = int64(len(wavData)) * 3 / 2
+	if w, code := buildUploadReq(t, wk, "1", wavData); code != 200 {
+		t.Fatalf("配额内第一次上传应成功，实际 %d body=%s", code, w.Body.String())
+	}
+	// 假 ffmpeg 产物很小，补一个占位文件模拟作品目录已被历史作品占满（距上限还剩不到一份录音的空间）。
+	usedNow := wk.dirSize()
+	remainRoom := int64(len(wavData)) / 2
+	filler := make([]byte, wk.MaxTotalBytes-remainRoom-usedNow)
+	if err := os.WriteFile(filepath.Join(wk.Dir, "existing_works.dat"), filler, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	beforeSize := wk.dirSize()
+	if w, code := buildUploadReq(t, wk, "1", wavData); code != 507 {
+		t.Fatalf("超出目录总配额应返回 507，实际 %d body=%s", code, w.Body.String())
+	}
+	if afterSize := wk.dirSize(); afterSize != beforeSize {
+		t.Fatalf("配额拒绝后目录占用不应增长: before=%d after=%d", beforeSize, afterSize)
+	}
+}

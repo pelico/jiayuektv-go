@@ -91,9 +91,9 @@ type HLS struct {
 	nvencState *bool // nil=尚未探测，true/false=已探测结果
 
 	buildingMu sync.Mutex
-	building   map[int64]TaskKind
+	tasks      map[int64]*buildTask
 
-	// sem 带优先级的转码并发信号量（S7）：TaskQueue 高优先级、TaskManual 低优先级；
+	// sem 带优先级的转码并发信号量（S7）：当前播放 TaskPlay > 下一首预热 TaskPreload > 手动缓存 TaskManual；
 	// nil 表示不限制并发（TranscodeConcurrency<=0）。
 	sem *prioSem
 
@@ -101,13 +101,28 @@ type HLS struct {
 	buildErrors map[int64]error
 }
 
-// TaskKind 区分转码任务类型（S4）：队列任务随离队取消，手动缓存任务不取消。
+// TaskKind 区分转码任务类型（S4/S7）。数值越小优先级越高，直接作为 prioSem 的 prio 使用。
 type TaskKind int
 
 const (
-	TaskQueue  TaskKind = iota // 播放/下一首预热：歌曲离开 playing/waiting 队列即取消
-	TaskManual                 // 手动缓存：在后台跑完并写入 .complete，不因不在队列被取消
+	TaskPlay    TaskKind = iota // 当前播放：最高优先级，可抢占正在运行的预热/手动缓存槽位
+	TaskPreload                 // 下一首预热：队列任务，歌曲离开 playing/waiting 队列即取消
+	TaskManual                  // 手动缓存：在后台跑完并写入 .complete，不因不在队列被取消
+
+	// TaskQueue 兼容旧名称：表示当前播放/队列任务（等同 TaskPlay）。
+	TaskQueue = TaskPlay
 )
+
+// buildTask 单个后台转码任务的运行状态（字段除原子标记外均在 buildingMu 下读写）。
+type buildTask struct {
+	kind        TaskKind           // 当前有效任务类型/信号量优先级（ensure 复用时只升不降）
+	manualKeep  bool               // 曾被手动缓存请求复用：即使后来被更高优先级复用，也不因不在队列被取消
+	waiter      *semWaiter         // 当前这次信号量排队的票据（用于优先级提升）
+	cancel      context.CancelFunc // 当前这次转码尝试的取消函数（用于抢占正在运行的 ffmpeg）
+	holdingSlot bool               // 当前是否持有转码槽位
+	preempted   atomic.Bool        // 本次取消是否由「更高优先级抢占」触发（不记为构建失败）
+	stopped     atomic.Bool        // 外部主动删除/移除（Remove 等），不再自动重排
+}
 
 // 任务取消/超时哨兵错误：命中后构建流程立即结束，不再尝试下一档编码。
 var (
@@ -125,15 +140,25 @@ func isAbortErr(err error) bool {
 // AMD 核显/独显(radeonsi)、常见 N 卡开源驱动布局。
 var vaapiDeviceCandidates = []string{"/dev/dri/renderD128", "/dev/dri/renderD129", "/dev/dri/card0"}
 
-// prioSem 带优先级的转码并发信号量（S7）：当前播放/等待队列歌曲的转码任务
-// （high）优先于手动缓存/预热任务（low）获得槽位——低优先级任务不会抢占
-// 正在点歌的房间，也不会让正在播放的歌排队等缓存。
+// semWaiter 一次信号量排队的票据：入队后仍可通过 promote 提升优先级。
+// done 为 true 表示槽位已授予（ch 已关闭），此后的 promote 是安全空操作。
+type semWaiter struct {
+	prio int
+	seq  uint64
+	ch   chan struct{}
+	done bool // 仅在 prioSem.mu 下读写
+}
+
+// prioSem 三档带优先级的转码并发信号量（S7）：
+//   - 优先级数值越小越优先（当前播放 < 下一首预热 < 手动缓存），同优先级按入队先后 FIFO；
+//   - 槽位已满时新任务排队，释放槽位直接移交给当前最优等待者（不允许低优先级插队）；
+//   - 排队中的任务被 promote 提升优先级后立即参与后续槽位分配，无需退出重排。
 type prioSem struct {
-	mu    sync.Mutex
-	cap   int
-	used  int
-	highQ []chan struct{} // 高优先级等待队列（FIFO）
-	lowQ  []chan struct{} // 低优先级等待队列（FIFO）
+	mu      sync.Mutex
+	cap     int
+	used    int
+	seq     uint64
+	waiters []*semWaiter
 }
 
 func newPrioSem(capacity int) *prioSem {
@@ -143,42 +168,80 @@ func newPrioSem(capacity int) *prioSem {
 	return &prioSem{cap: capacity}
 }
 
-// acquire 获取一个槽位。high=true 为队列任务（当前歌/预热），false 为手动缓存。
-// 队列非空时不允许任何任务插队；释放时优先唤醒高优先级等待者。
-func (p *prioSem) acquire(high bool) {
+// enqueue 非阻塞申请槽位：有空闲且无人排队时立即授予，否则挂入等待队列并返回票据。
+func (p *prioSem) enqueue(prio int) *semWaiter {
 	p.mu.Lock()
-	if p.used < p.cap && len(p.highQ) == 0 && (high || len(p.lowQ) == 0) {
+	defer p.mu.Unlock()
+	ch := make(chan struct{})
+	if p.used < p.cap && len(p.waiters) == 0 {
 		p.used++
-		p.mu.Unlock()
-		return
+		close(ch)
+		return &semWaiter{prio: prio, ch: ch, done: true}
 	}
-	ch := make(chan struct{}, 1)
-	if high {
-		p.highQ = append(p.highQ, ch)
-	} else {
-		p.lowQ = append(p.lowQ, ch)
-	}
-	p.mu.Unlock()
-	<-ch // release 把槽位直接移交（used 保持不变）
+	p.seq++
+	w := &semWaiter{prio: prio, seq: p.seq, ch: ch}
+	p.waiters = append(p.waiters, w)
+	return w
 }
 
-// release 归还一个槽位：有等待者时直接移交槽位，否则归还计数。
+// wait 阻塞直到票据对应的槽位被授予。
+func (p *prioSem) wait(w *semWaiter) {
+	<-w.ch
+}
+
+// promote 提升排队中票据的优先级（prio 数值更小）。已授予槽位或优先级未提高时为空操作。
+func (p *prioSem) promote(w *semWaiter, prio int) {
+	if w == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if w.done || prio >= w.prio {
+		return
+	}
+	w.prio = prio
+}
+
+// release 归还一个槽位：有等待者时按 (优先级, 入队序) 选最优者直接移交，否则归还计数。
 func (p *prioSem) release() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if len(p.highQ) > 0 {
-		ch := p.highQ[0]
-		p.highQ = p.highQ[1:]
-		ch <- struct{}{}
-		return
-	}
-	if len(p.lowQ) > 0 {
-		ch := p.lowQ[0]
-		p.lowQ = p.lowQ[1:]
-		ch <- struct{}{}
+	if len(p.waiters) > 0 {
+		best := 0
+		for i := 1; i < len(p.waiters); i++ {
+			a, b := p.waiters[i], p.waiters[best]
+			if a.prio < b.prio || (a.prio == b.prio && a.seq < b.seq) {
+				best = i
+			}
+		}
+		w := p.waiters[best]
+		p.waiters = append(p.waiters[:best], p.waiters[best+1:]...)
+		w.done = true
+		close(w.ch)
 		return
 	}
 	p.used--
+}
+
+// playDeficit 计算「等待中的当前播放任务数 - 当前空闲槽位数」。
+// deficit>0 说明当前播放正在等槽位，需要抢占已运行低优先级任务。
+func (p *prioSem) playDeficit(playPrio int) int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	waiting := 0
+	for _, w := range p.waiters {
+		if w.prio == playPrio {
+			waiting++
+		}
+	}
+	free := p.cap - p.used
+	if deficit := waiting - free; deficit > 0 {
+		return deficit
+	}
+	return 0
 }
 
 // TranscodeSem 全局转码并发信号量：已替换为 HLS 实例内的带优先级信号量 sem（S7）。
@@ -206,7 +269,7 @@ func NewWithOptions(dir, vaapiDevice string, maxAgeDays int, nvenc string, trans
 		MaxAgeDays:  maxAgeDays,
 		NVENC:       nvenc,
 		Opts:        opts,
-		building:    make(map[int64]TaskKind),
+		tasks:       make(map[int64]*buildTask),
 		buildErrors: make(map[int64]error),
 	}
 	if transcodeConcurrency > 0 {
@@ -855,7 +918,7 @@ func trackCount(song *db.Song) int64 {
 // .strm 网盘占位文件在此统一解析为实际 URL/路径作为 ffmpeg 输入。
 // kind=TaskManual（手动缓存）不检查队列；队列任务在歌曲离开 playing/waiting 时
 // 取消任务上下文，所有轨道 ffmpeg 立即终止且不再降级重试（S4）。
-func (h *HLS) buildHLS(song *db.Song, dir string, kind TaskKind) error {
+func (h *HLS) buildHLS(taskCtx context.Context, taskCancel context.CancelFunc, song *db.Song, dir string, kind TaskKind) error {
 	tc := trackCount(song)
 	songTag := fmt.Sprintf(`[歌曲 id=%d "%s"]`, song.ID, titleOrFilename(song))
 	src := scanner.ResolveInputPath(song.Filepath)
@@ -866,8 +929,6 @@ func (h *HLS) buildHLS(song *db.Song, dir string, kind TaskKind) error {
 
 	logger.Info("TRANSCODE", fmt.Sprintf("%s 开始转码，共 %d 条音轨%s%s%s", songTag, tc, map[bool]string{true: "（1=原唱, 2=伴唱）", false: ""}[tc >= 2], map[bool]string{true: "，串行模式", false: ""}[h.Opts.TranscodeSerial], map[bool]string{true: "，手动缓存", false: ""}[kind == TaskManual]))
 
-	taskCtx, taskCancel := context.WithCancel(context.Background())
-	defer taskCancel()
 	var leftQueue atomic.Bool
 	if song.ID > 0 {
 		go func() {
@@ -878,8 +939,8 @@ func (h *HLS) buildHLS(song *db.Song, dir string, kind TaskKind) error {
 				case <-taskCtx.Done():
 					return
 				case <-t.C:
-					// 运行中被升级为手动缓存任务：不再因离队取消。
-					if k, ok := h.buildingKind(song.ID); ok && k == TaskManual {
+					// 运行中被升级为手动缓存（或带 manualKeep 标记）任务：不再因离队取消。
+					if h.skipQueueCancel(song.ID) {
 						continue
 					}
 					if !isSongStillQueued(song.ID) {
@@ -994,20 +1055,40 @@ func (h *HLS) isFresh(id int64, srcPath string) bool {
 func (h *HLS) buildingKind(id int64) (TaskKind, bool) {
 	h.buildingMu.Lock()
 	defer h.buildingMu.Unlock()
-	k, ok := h.building[id]
-	return k, ok
+	t, ok := h.tasks[id]
+	if !ok {
+		return 0, false
+	}
+	return t.kind, true
 }
 
-func (h *HLS) markBuilding(id int64, kind TaskKind) {
+func (h *HLS) skipQueueCancel(id int64) bool {
 	h.buildingMu.Lock()
-	h.building[id] = kind
-	h.buildingMu.Unlock()
+	defer h.buildingMu.Unlock()
+	t, ok := h.tasks[id]
+	return ok && (t.kind == TaskManual || t.manualKeep)
 }
 
+// unmarkBuilding 外部主动终止并移除任务标记（Remove 等）：阻止自动重排并取消正在跑的 ffmpeg。
+// 任务自身协程退出时使用 finishTaskIfCurrent（只摘除自己这一代任务，避免误删复用期间新建的同名任务）。
 func (h *HLS) unmarkBuilding(id int64) {
 	h.buildingMu.Lock()
-	delete(h.building, id)
-	h.buildingMu.Unlock()
+	defer h.buildingMu.Unlock()
+	if t, ok := h.tasks[id]; ok {
+		t.stopped.Store(true)
+		if t.cancel != nil {
+			t.cancel()
+		}
+		delete(h.tasks, id)
+	}
+}
+
+func (h *HLS) finishTaskIfCurrent(id int64, t *buildTask) {
+	h.buildingMu.Lock()
+	defer h.buildingMu.Unlock()
+	if h.tasks[id] == t {
+		delete(h.tasks, id)
+	}
 }
 
 func (h *HLS) getBuildError(id int64) (error, bool) {
@@ -1034,14 +1115,19 @@ func (h *HLS) IsCached(song *db.Song) bool {
 	return h.isFresh(song.ID, song.Filepath)
 }
 
-// Ensure 返回可用的 master.m3u8 路径。若歌曲尚未转码，则立即写出 master、
-// 清空旧产物，并把耗时转码丢到后台执行（渐进式，不阻塞请求）。
-// 队列任务：歌曲离开 playing/waiting 队列时会被取消。
+// Ensure 当前播放任务：最高优先级（TaskPlay）。歌曲离开 playing/waiting 队列时会被取消；
+// 槽位不足时会抢占正在运行的预热/手动缓存任务，保证切歌不必等预热跑完（S7）。
 func (h *HLS) Ensure(song *db.Song) (string, error) {
-	return h.ensure(song, TaskQueue)
+	return h.ensure(song, TaskPlay)
 }
 
-// EnsureManual 手动缓存任务：在后台跑完并写入 .complete，不因歌曲不在队列被取消（S4）。
+// EnsurePreload 下一首预热任务：中优先级（TaskPreload），队列任务随离队取消（S7）。
+func (h *HLS) EnsurePreload(song *db.Song) (string, error) {
+	return h.ensure(song, TaskPreload)
+}
+
+// EnsureManual 手动缓存任务：最低优先级（TaskManual），在后台跑完并写入 .complete，不因歌曲不在队列被取消（S4）。
+// 若已有预热任务在跑，收到手动缓存请求只升级「离队不取消」属性、不降低其已获得/已排队的优先级（S4/S7 兼容）。
 func (h *HLS) EnsureManual(song *db.Song) (string, error) {
 	return h.ensure(song, TaskManual)
 }
@@ -1060,48 +1146,178 @@ func (h *HLS) ensure(song *db.Song, kind TaskKind) (string, error) {
 		return h.MasterPath(id), nil
 	}
 
-	// 检查与标记在同一把锁内完成，避免并发请求重复创建任务。
+	// 检查与登记在同一把锁内完成，避免并发请求重复创建任务。
 	h.buildingMu.Lock()
-	if _, ok := h.building[id]; ok {
-		// 已有队列任务在跑时收到手动缓存请求：升级为手动任务，不再随离队取消。
-		if kind == TaskManual {
-			h.building[id] = TaskManual
+	if t, ok := h.tasks[id]; ok {
+		// 已有任务直接复用并提升优先级（只升不降）：
+		//   - 预热/手动缓存变成当前播放 -> 升为 TaskPlay 并提升信号量排队位置，必要时抢占运行中的低优先级槽位；
+		//   - 队列任务收到手动缓存请求 -> 保留较高优先级，但标记离队不取消（TaskManual 语义由队列 watcher 判断）；
+		// 注：优先级数值只升不降时，手动缓存的「不随离队取消」通过 manualKeep 标志独立记录，避免降级信号量优先级。
+		if kind < t.kind {
+			t.kind = kind
 		}
+		if kind == TaskManual {
+			t.manualKeep = true
+		}
+		w := t.waiter
+		sem := h.sem
+		prioNow := int(t.kind)
+		needPreempt := t.kind == TaskPlay
 		h.buildingMu.Unlock()
-		logger.Info("TRANSCODE", fmt.Sprintf("%s 已有转码任务在后台进行中，本次请求直接复用该任务", songTag))
+
+		if sem != nil {
+			sem.promote(w, prioNow)
+		}
+		if needPreempt {
+			h.preemptForPlay(id)
+		}
+		logger.Info("TRANSCODE", fmt.Sprintf("%s 已有转码任务在后台进行中，本次请求复用并提升优先级（当前类型 %d）", songTag, prioNow))
 		return h.MasterPath(id), nil
 	}
-	h.building[id] = kind
+	t := &buildTask{kind: kind}
+	h.tasks[id] = t
 	h.buildingMu.Unlock()
 
 	// 清空旧目录（上一次失败/源文件替换留下的半成品），立即写出 master。
 	dir := h.OutDir(id)
 	if err := os.RemoveAll(dir); err != nil {
-		h.unmarkBuilding(id)
+		h.finishTaskIfCurrent(id, t)
 		return "", err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		h.unmarkBuilding(id)
+		h.finishTaskIfCurrent(id, t)
 		return "", err
 	}
 	h.writeMasterPlaylist(dir, trackCount(song))
 	h.clearBuildError(id)
 
+	// 同步入队信号量（非阻塞），保证后续 promote 一定能拿到票据。
+	h.buildingMu.Lock()
+	if h.sem != nil {
+		t.waiter = h.sem.enqueue(int(kind))
+	}
+	h.buildingMu.Unlock()
+	if kind == TaskPlay {
+		h.preemptForPlay(id)
+	}
+
 	go func() {
-		defer h.unmarkBuilding(id)
-		if h.sem != nil {
-			high := kind == TaskQueue // S7：当前播放/预热任务优先于手动缓存
-			h.sem.acquire(high)
-			defer h.sem.release()
-			logger.Info("TRANSCODE", fmt.Sprintf("%s 获得转码槽位（%s）", songTag,
-				map[bool]string{true: "高优先级", false: "低优先级"}[high]))
-		}
-		if err := h.buildHLS(song, dir, kind); err != nil {
+		defer h.finishTaskIfCurrent(id, t)
+		for attempt := 0; ; attempt++ {
+			h.buildingMu.Lock()
+			w := t.waiter
+			h.buildingMu.Unlock()
+			if h.sem != nil && w != nil {
+				h.sem.wait(w)
+			}
+
+			h.buildingMu.Lock()
+			if t.stopped.Load() || h.tasks[id] != t {
+				h.buildingMu.Unlock()
+				if h.sem != nil {
+					h.sem.release()
+				}
+				return
+			}
+			t.holdingSlot = true
+			curKind := t.kind
+			taskCtx, taskCancel := context.WithCancel(context.Background())
+			t.cancel = taskCancel
+			h.buildingMu.Unlock()
+
+			logger.Info("TRANSCODE", fmt.Sprintf("%s 获得转码槽位（类型 %d）", songTag, curKind))
+			err := h.buildHLS(taskCtx, taskCancel, song, dir, curKind)
+			taskCancel()
+
+			h.buildingMu.Lock()
+			t.holdingSlot = false
+			t.cancel = nil
+			h.buildingMu.Unlock()
+			if h.sem != nil {
+				h.sem.release()
+			}
+
+			if err == nil {
+				return
+			}
+			if t.stopped.Load() {
+				return
+			}
+			if t.preempted.Load() {
+				t.preempted.Store(false)
+				if attempt >= 4 {
+					logger.Warn("TRANSCODE", fmt.Sprintf("%s 多次被更高优先级任务抢占，本次任务结束（后续请求会重新触发）", songTag))
+					return
+				}
+				h.buildingMu.Lock()
+				kindNow := t.kind
+				h.buildingMu.Unlock()
+				if kindNow != TaskManual && !t.manualKeep && !isSongStillQueued(id) {
+					logger.Info("TRANSCODE", fmt.Sprintf("%s 让出槽位后歌曲已不在队列，取消预热重排", songTag))
+					return
+				}
+				// 让槽先给当前播放使用；稍后重新排队恢复未完成的预热/缓存，避免预热只触发一次而永久丢失。
+				delay := 3 * time.Second
+				if kindNow == TaskManual && curKind == TaskManual {
+					delay = 15 * time.Second
+				}
+				logger.Info("TRANSCODE", fmt.Sprintf("%s 已被当前播放抢占让位，%s 后重新排队（不记为失败）", songTag, delay))
+				time.Sleep(delay)
+				if t.stopped.Load() {
+					return
+				}
+				h.buildingMu.Lock()
+				if h.sem != nil {
+					t.waiter = h.sem.enqueue(int(t.kind))
+				} else {
+					t.waiter = nil
+				}
+				h.buildingMu.Unlock()
+				continue
+			}
 			h.setBuildError(id, err)
+			return
 		}
 	}()
 
 	return h.MasterPath(id), nil
+}
+
+// preemptForPlay 为当前播放腾出转码槽位：当信号量中等待的当前播放任务数多于空闲槽位时，
+// 取消正在占用槽位的低优先级任务（先手动缓存、再下一首预热），使其释放槽位。
+func (h *HLS) preemptForPlay(exceptID int64) {
+	if h.sem == nil {
+		return
+	}
+	h.buildingMu.Lock()
+	defer h.buildingMu.Unlock()
+	deficit := h.sem.playDeficit(int(TaskPlay))
+	if deficit <= 0 {
+		return
+	}
+	type victim struct {
+		id int64
+		t  *buildTask
+	}
+	var victims []victim
+	for id, t := range h.tasks {
+		if id == exceptID || !t.holdingSlot || t.kind == TaskPlay || t.cancel == nil {
+			continue
+		}
+		victims = append(victims, victim{id: id, t: t})
+	}
+	sort.Slice(victims, func(i, j int) bool {
+		if victims[i].t.kind != victims[j].t.kind {
+			return victims[i].t.kind > victims[j].t.kind // 数值大 = 优先级低，先让位
+		}
+		return victims[i].id < victims[j].id
+	})
+	for i := 0; i < deficit && i < len(victims); i++ {
+		v := victims[i]
+		v.t.preempted.Store(true)
+		v.t.cancel()
+		logger.Info("TRANSCODE", fmt.Sprintf("[歌曲 id=%d] 当前播放等待槽位：抢占终止低优先级转码（类型 %d）为其让位", v.id, v.t.kind))
+	}
 }
 
 // WaitForFile 轮询等待某个分片/子播放列表出现；转码失败或超时则返回错误。
