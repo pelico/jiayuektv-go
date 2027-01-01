@@ -3,7 +3,7 @@ package scanner
 import "testing"
 
 type tc struct {
-	name                 string
+	name                       string
 	artist, title, lang, genre string
 }
 

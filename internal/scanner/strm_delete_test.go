@@ -85,12 +85,12 @@ func TestDeleteSongAndRefs(t *testing.T) {
 // TestIsNetFilename 验证网盘 filename 特征识别。
 func TestIsNetFilename(t *testing.T) {
 	cases := map[string]bool{
-		"net/歌手-歌名.mkv":   true,
+		"net/歌手-歌名.mkv":     true,
 		"net_net/歌手-歌名.mkv": true,
-		"音乐_net/歌手-歌名.mkv": true,
-		"本地/歌手-歌名.mkv":    false,
-		"歌手-歌名.mkv":        false,
-		"netx/歌手-歌名.mkv":   false,
+		"音乐_net/歌手-歌名.mkv":  true,
+		"本地/歌手-歌名.mkv":      false,
+		"歌手-歌名.mkv":         false,
+		"netx/歌手-歌名.mkv":    false,
 	}
 	for f, want := range cases {
 		if got := isNetFilename(f); got != want {

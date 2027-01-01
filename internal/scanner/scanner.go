@@ -262,14 +262,14 @@ var execCommand = func(ctx context.Context, name string, args ...string) ([]byte
 
 // listFilesRecursive 递归收集曲库视频文件（用于子目录来源）：
 // os.Stat 会跟随符号链接，断链/目标已删除的文件在此被排除；
-// 单个坏目录只跳过不中断整体扫描。
-func listFilesRecursive(dir string) []string {
-	var results []string
+// 返回的 ok 表示整棵目录树是否全部读取成功（false 时本轮不可据此清理缺失记录）。
+func listFilesRecursive(dir string) (results []string, ok bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		logger.Error("SCAN", "曲库目录读取失败，已跳过("+dir+"): "+err.Error())
-		return results
+		return results, false
 	}
+	ok = true
 	for _, entry := range entries {
 		full := filepath.Join(dir, entry.Name())
 		// 跟随符号链接校验目标真实存在性，死链/不可访问跳过。
@@ -278,23 +278,27 @@ func listFilesRecursive(dir string) []string {
 			continue
 		}
 		if info.IsDir() {
-			results = append(results, listFilesRecursive(full)...)
+			sub, subOK := listFilesRecursive(full)
+			results = append(results, sub...)
+			if !subOK {
+				ok = false
+			}
 		} else if VideoExt[strings.ToLower(filepath.Ext(entry.Name()))] {
 			results = append(results, full)
 		}
 	}
-	return results
+	return results, ok
 }
 
 // rootLevelFiles 只收集目录根级（不递归子目录）的视频文件。
 // 用于默认根来源（/mv、/mv-net 根直接放文件的用法）：子目录由各自来源
 // 负责扫描，默认根不再递归，避免与子目录来源重复入库。
-func rootLevelFiles(dir string) []string {
-	var results []string
+// 返回的 ok 表示根目录是否读取成功。
+func rootLevelFiles(dir string) (results []string, ok bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		logger.Error("SCAN", "曲库目录读取失败，已跳过("+dir+"): "+err.Error())
-		return results
+		return results, false
 	}
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -309,7 +313,7 @@ func rootLevelFiles(dir string) []string {
 			results = append(results, full)
 		}
 	}
-	return results
+	return results, true
 }
 
 // DefaultLanguages 语种预设（1.2.0：文件名尾部 "-语种-风格" 解析 + 后台可自定义）。
@@ -568,19 +572,25 @@ func (s *Scanner) ScanLibrary() ScanResult {
 	added := 0
 	total := 0
 	validSet := make(map[string]bool) // 当前启用来源下有效 filename 集合（用于清理）
+	// 每个来源本轮的扫描情况（S2）：扫到文件数 + 目录树是否完整可读，
+	// 供 removeMissing 判断该来源是否允许执行缺失清理。
+	stats := make(map[Source]sourceStat, len(enabled))
 	type job struct{ path, filename string }
 	var pending []job
 	for _, src := range enabled {
 		if _, err := os.Stat(src.Root); err != nil {
 			logger.Error("SCAN", "曲库来源不可访问，已跳过("+src.Label+"): "+err.Error())
+			stats[src] = sourceStat{scanned: 0, readable: false}
 			continue
 		}
 		var files []string
+		var ok bool
 		if src.Name == "" {
-			files = rootLevelFiles(src.Root)
+			files, ok = rootLevelFiles(src.Root)
 		} else {
-			files = listFilesRecursive(src.Root)
+			files, ok = listFilesRecursive(src.Root)
 		}
+		stats[src] = sourceStat{scanned: len(files), readable: ok}
 		prefix := src.Name
 		if prefix != "" {
 			prefix += "/"
@@ -644,7 +654,7 @@ func (s *Scanner) ScanLibrary() ScanResult {
 
 	// 清理源文件已不存在的记录（仅清理启用来源管辖范围内的记录，
 	// 未启用/已移除来源的记录保留，避免误删未挂载曲库）。
-	removed := s.removeMissing(validSet, enabled)
+	removed := s.removeMissing(validSet, enabled, stats)
 
 	return ScanResult{Total: total, Added: added, Removed: removed}
 }
@@ -828,44 +838,66 @@ func repairBrokenFilenames(sources []Source) int {
 //     可能的反斜杠（Windows 开发环境早期版本产生）；
 //   - 规范化后重复的记录（同一文件在默认根递归时期与子目录来源各入一次库）
 //     只保留一条：优先保留本来就是正斜杠规范化的记录，其次保留较小 id；
-//   - 只处理属于启用来源管辖范围的记录：有效集合之外的 filename，若前缀匹配
-//     任一启用来源则判定为已缺失并清理；
-//   - 网盘（/mv-net）曲目特殊规则：网盘来源被移除挂载（来源目录消失或当前
-//     不可访问）时，其曲目记录一并清理——网盘歌曲没有本地实体文件，挂载移除
-//     即代表不可用；本地来源目录不可访问时仍保留记录（防误删未挂载的本地曲库）。
-//   - 来源目录完全不可发现（DiscoverSources 不再列出）时，按 filename 特征
-//     识别网盘曲目（"net/…" 前缀或首目录段以 "_net" 结尾）并清理，其余保留。
-func (s *Scanner) removeMissing(validSet map[string]bool, sources []Source) int {
+//   - 只处理属于启用来源管辖范围的记录；
+//   - S2 安全防护：来源目录不可访问、目录树读取不完整、本轮扫到 0 个文件、
+//     或待删记录占该来源库内记录比例超过 maxCleanupRemoveRatio 时，跳过该来源的
+//     缺失清理并逐条告警，防止硬盘未挂载/空目录挂载时清空曲库；
+//   - 网盘来源（/mv-net）不可访问或来源目录消失时同样不自动清理，只告警。
+//
+// sourceStat 记录一个来源在本轮扫描中的状态（S2 清理安全判定用）。
+type sourceStat struct {
+	scanned  int  // 本轮扫到的视频文件数
+	readable bool // 目录树是否读取完整（任一级 ReadDir 失败即 false）
+}
+
+// maxCleanupRemoveRatio 单次扫描允许自动清理的缺失记录比例上限：
+// 待删记录占该来源库内记录的比例超过该值，视为挂载异常/目录被清空，跳过清理并告警。
+const maxCleanupRemoveRatio = 0.5
+
+func (s *Scanner) removeMissing(validSet map[string]bool, sources []Source, stats map[Source]sourceStat) int {
 	// 来源前缀规则：Name="" 的默认来源用空串表示"无前缀根文件"；
-	// rootPath 用于判断来源目录当前是否可访问；kind 区分本地/网盘删除策略。
+	// rootPath 用于判断来源目录当前是否可访问；kind 区分本地/网盘。
 	type prefixRule struct {
 		prefix   string
 		root     bool   // 默认根（无前缀），只匹配不含 "/" 的根级 filename
 		rootPath string // 来源根路径
 		kind     string // local | net
+		scanned  int
+		readable bool
+		accessOK bool
 	}
 	var rules []prefixRule
 	for _, src := range sources {
-		if src.Name == "" {
-			rules = append(rules, prefixRule{prefix: "", root: true, rootPath: src.Root, kind: src.Kind})
-		} else {
-			rules = append(rules, prefixRule{prefix: src.Name + "/", rootPath: src.Root, kind: src.Kind})
+		st := stats[src]
+		_, statErr := os.Stat(src.Root)
+		rule := prefixRule{
+			prefix:   src.Name + "/",
+			rootPath: src.Root,
+			kind:     src.Kind,
+			scanned:  st.scanned,
+			readable: st.readable,
+			accessOK: statErr == nil,
 		}
+		if src.Name == "" {
+			rule.prefix = ""
+			rule.root = true
+		}
+		rules = append(rules, rule)
 	}
-	belongsToEnabled := func(filename string) *prefixRule {
+	belongsToEnabled := func(filename string) (int, *prefixRule) {
 		for i := range rules {
 			r := &rules[i]
 			if r.root {
 				if !strings.Contains(filename, "/") {
-					return r
+					return i, r
 				}
 				continue
 			}
 			if strings.HasPrefix(filename, r.prefix) {
-				return r
+				return i, r
 			}
 		}
-		return nil
+		return -1, nil
 	}
 
 	rows, err := db.DB.Query("SELECT id, filename FROM songs")
@@ -887,6 +919,7 @@ func (s *Scanner) removeMissing(validSet map[string]bool, sources []Source) int 
 		}
 	}
 
+	// 第一遍：规范化去重（与来源无关），并收集各来源的"库内总数"与"待删候选"。
 	removed := 0
 	normSeen := make(map[string]int64) // 规范化 filename -> 保留的记录 id
 	normFilenames := make(map[int64]string)
@@ -900,6 +933,8 @@ func (s *Scanner) removeMissing(validSet map[string]bool, sources []Source) int 
 		}
 		removed++
 	}
+	ruleTotal := make([]int, len(rules)) // 该来源库内记录总数（有效 + 待删）
+	missing := make([][]songRef, len(rules))
 	for _, r := range all {
 		key := filepath.ToSlash(r.filename)
 		// 规范化后重复：优先保留正斜杠记录，其次保留较小 id。
@@ -922,33 +957,49 @@ func (s *Scanner) removeMissing(validSet map[string]bool, sources []Source) int 
 		}
 		normSeen[key] = r.id
 		normFilenames[r.id] = r.filename
-		if validSet[key] {
-			continue
-		}
-		rule := belongsToEnabled(key)
+		idx, rule := belongsToEnabled(key)
 		if rule == nil {
-			// 来源目录已从发现结果中消失（被移除挂载/不再挂载）。
-			// 网盘曲目按 filename 特征识别并清理；其它记录保留，防误删。
+			// 来源目录已从发现结果中消失（未启用/已移除挂载）：保留记录，
+			// 网盘来源也不再自动清理（S2：除非用户确认，否则不自动删）。
 			if isNetFilename(key) {
-				logger.Info("SCAN", "清理已移除网盘来源的曲目: "+key)
-				del(r.id)
+				logger.Warn("SCAN", "网盘来源已不可发现，保留曲目记录（不自动清理）: "+key)
 			}
 			continue
 		}
-		if _, err := os.Stat(rule.rootPath); err != nil {
-			if rule.kind == "net" {
-				// 网盘来源当前不可访问（挂载被移除/暂离线）：网盘歌曲无本地实体，
-				// 不可用即清理。
-				logger.Info("SCAN", "清理不可访问网盘来源的曲目: "+key)
-				del(r.id)
-				continue
-			}
-			// 来源目录当前不可访问（未挂载/暂离线）：保留，防误删。
-			logger.Warn("SCAN", fmt.Sprintf("来源目录不可访问(%s)，保留曲目记录: %s", rule.rootPath, key))
+		ruleTotal[idx]++
+		if !validSet[key] {
+			missing[idx] = append(missing[idx], r)
+		}
+	}
+
+	// 第二遍：仅对读取完整、可访问、本轮确实扫到文件且缺失比例未超阈值的来源执行清理。
+	for i, rule := range rules {
+		cands := missing[i]
+		if len(cands) == 0 {
 			continue
 		}
-		logger.Info("SCAN", "清理已删除文件对应的曲目: "+key)
-		del(r.id)
+		blocked := ""
+		switch {
+		case !rule.accessOK:
+			blocked = fmt.Sprintf("来源目录不可访问(%s)", rule.rootPath)
+		case !rule.readable:
+			blocked = "来源目录存在读取失败"
+		case rule.scanned == 0:
+			blocked = "本轮扫描到 0 个文件（疑似未挂载/目录为空）"
+		case ruleTotal[i] > 0 && float64(len(cands))/float64(ruleTotal[i]) > maxCleanupRemoveRatio:
+			blocked = fmt.Sprintf("待删 %d/%d 超过 %.0f%% 阈值", len(cands), ruleTotal[i], maxCleanupRemoveRatio*100)
+		}
+		if blocked != "" {
+			logger.Warn("SCAN", fmt.Sprintf("跳过缺失清理，保留 %d 条记录：%s（来源 %s）", len(cands), blocked, rule.rootPath))
+			for _, r := range cands {
+				logger.Warn("SCAN", fmt.Sprintf("  保留疑似缺失曲目记录(id=%d): %s", r.id, r.filename))
+			}
+			continue
+		}
+		for _, r := range cands {
+			logger.Info("SCAN", "清理已删除文件对应的曲目: "+r.filename)
+			del(r.id)
+		}
 	}
 	return removed
 }
