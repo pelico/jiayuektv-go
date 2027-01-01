@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -424,14 +425,33 @@ func ParseFilename(filename string) (artist, title, language, genre string) {
 	return artist, title, language, genre
 }
 
+// FilenameDir 返回曲库 filename 中的目录前缀（含结尾 '/'），无目录时返回空串。
+// filename 统一使用正斜杠分隔（见 ScanLibrary），这里兼容历史反斜杠数据。
+func FilenameDir(filename string) string {
+	s := strings.ReplaceAll(filename, "\\", "/")
+	if i := strings.LastIndexByte(s, '/'); i >= 0 {
+		return s[:i+1]
+	}
+	return ""
+}
+
+// ContainsPathSeparator 判断文本是否含有路径分隔符（/ 或 \）。
+// 歌名/歌手/语种/风格会被拼进磁盘文件名，含分隔符会逃出曲库目录，必须拒绝。
+func ContainsPathSeparator(s string) bool {
+	return strings.ContainsAny(s, `/\`)
+}
+
 // BuildFilename 根据原文件名与新的语种/风格，构造规范化新文件名：
 //
 //	歌手 - 歌名 - 语种 - 风格.ext（未设置的段保留原文件名解析值，仍为空则省略）
 //
+// 保留原 filename 的目录前缀（如 library1/子目录/），只重写最后一段文件名；
+// 否则写回库里的 filename 会丢掉来源前缀，下次扫描被当成新歌（S1）。
 // 供管理后台"批量设置语种/风格 + 同步修改文件名"使用；文件名前缀（歌手/歌名）
 // 原样保留，仅重写尾部元数据段，保证与 ParseFilename 解析规则互逆。
 func BuildFilename(oldFilename string, setLang bool, lang string, setGenre bool, genre string) string {
-	base := filepath.Base(oldFilename)
+	dir := FilenameDir(oldFilename)
+	base := filepath.Base(strings.ReplaceAll(oldFilename, "\\", "/"))
 	ext := filepath.Ext(base)
 	artist, title, oldLang, oldGenre := ParseFilename(base)
 	finalLang, finalGenre := oldLang, oldGenre
@@ -448,7 +468,7 @@ func BuildFilename(oldFilename string, setLang bool, lang string, setGenre bool,
 	if finalGenre != "" {
 		parts = append(parts, finalGenre)
 	}
-	return strings.Join(parts, " - ") + ext
+	return dir + strings.Join(parts, " - ") + ext
 }
 
 // BuildFilenameAll 根据歌手/歌名/语种/风格完整重建文件名（单曲编辑同步改名用）。
@@ -522,6 +542,10 @@ func (s *Scanner) ScanLibrary() ScanResult {
 		logger.Error("SCAN", "曲库目录不可访问，已跳过本次扫描以避免误删曲库")
 		return ScanResult{Error: "MV_DIR_UNAVAILABLE"}
 	}
+
+	// S1 修复：历史上因改名只写回文件名、丢失来源目录前缀的记录，
+	// 在扫描比对前先按 filepath 反推正确的 filename，保住 id 及收藏/历史/点唱数。
+	repairBrokenFilenames(enabled)
 
 	// 收集已入库文件名（全量，用于渐进式去重）。
 	existingSet := make(map[string]bool)
@@ -704,6 +728,99 @@ func (s *Scanner) backfillAudioTracks() {
 			logger.Error("SCAN", "曲库扫描-音轨补全失败(id="+itoa(p.id)+"): "+err.Error())
 		}
 	}
+}
+
+// repairBrokenFilenames 修复库里 filename 丢失来源目录前缀的旧记录（S1）：
+// 以实际存在的 filepath 为准，按所属启用来源反推 filename（来源前缀 + 相对路径），
+// 若与库内不符且目标 filename 未被其它记录占用，则就地更新 filename（id 不变）。
+// 只处理 filepath 真实存在且位于启用来源根下的记录，不碰其它数据。
+func repairBrokenFilenames(sources []Source) int {
+	rows, err := db.DB.Query("SELECT id, filename, filepath FROM songs")
+	if err != nil {
+		return 0
+	}
+	type rec struct {
+		id       int64
+		filename string
+		filepath string
+	}
+	var all []rec
+	owner := map[string]int64{}
+	for rows.Next() {
+		var r rec
+		if rows.Scan(&r.id, &r.filename, &r.filepath) == nil {
+			all = append(all, r)
+			owner[r.filename] = r.id
+		}
+	}
+	rows.Close()
+	if len(all) == 0 {
+		return 0
+	}
+
+	// 归一化来源根，便于按路径前缀匹配（长根优先，避免嵌套目录误判）。
+	type rootRule struct {
+		root   string
+		name   string
+		isRoot bool // 默认根来源（只收根级文件，无目录前缀）
+	}
+	var rules []rootRule
+	for _, src := range sources {
+		abs, err := filepath.Abs(src.Root)
+		if err != nil {
+			continue
+		}
+		rules = append(rules, rootRule{root: filepath.Clean(abs), name: src.Name, isRoot: src.Name == ""})
+	}
+	sort.SliceStable(rules, func(i, j int) bool { return len(rules[i].root) > len(rules[j].root) })
+
+	expectedFilename := func(fp string) (string, bool) {
+		abs, err := filepath.Abs(fp)
+		if err != nil {
+			return "", false
+		}
+		abs = filepath.Clean(abs)
+		for _, r := range rules {
+			rel, err := filepath.Rel(r.root, abs)
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+				continue
+			}
+			rel = filepath.ToSlash(rel)
+			if r.isRoot {
+				if strings.Contains(rel, "/") {
+					continue // 根来源只管根级文件
+				}
+				return rel, true
+			}
+			return r.name + "/" + rel, true
+		}
+		return "", false
+	}
+
+	fixed := 0
+	for _, r := range all {
+		st, err := os.Stat(r.filepath)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		want, ok := expectedFilename(r.filepath)
+		if !ok || want == r.filename {
+			continue
+		}
+		if other, used := owner[want]; used && other != r.id {
+			logger.Warn("SCAN", fmt.Sprintf("修复曲目 filename 失败(id=%d): 目标 %q 已被 id=%d 占用", r.id, want, other))
+			continue
+		}
+		if _, err := db.DB.Exec("UPDATE songs SET filename=? WHERE id=?", want, r.id); err != nil {
+			logger.Warn("SCAN", fmt.Sprintf("修复曲目 filename 失败(id=%d): %s", r.id, err.Error()))
+			continue
+		}
+		delete(owner, r.filename)
+		owner[want] = r.id
+		fixed++
+		logger.Warn("SCAN", fmt.Sprintf("已修复丢失来源前缀的曲目(id=%d): %q -> %q", r.id, r.filename, want))
+	}
+	return fixed
 }
 
 // removeMissing 删除数据库中源文件已不存在的歌曲记录及其关联数据。

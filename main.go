@@ -50,9 +50,9 @@ var (
 	digitsRe   = regexp.MustCompile(`^\d+$`)
 
 	// voiceMu / voiceLastSwitch：音轨切换防回环去重状态（见 handleVoiceSwitch 注释）。
-	voiceMu          sync.Mutex
-	voiceLastSwitch  = map[string]time.Time{}
-	scanMu           sync.Mutex // 1.0.4：扫描互斥，防并发扫描
+	voiceMu         sync.Mutex
+	voiceLastSwitch = map[string]time.Time{}
+	scanMu          sync.Mutex // 1.0.4：扫描互斥，防并发扫描
 )
 
 func main() {
@@ -533,6 +533,13 @@ func handleUpdateSong(w http.ResponseWriter, r *http.Request) {
 	body.Artist = strings.TrimSpace(body.Artist)
 	body.Language = strings.TrimSpace(body.Language)
 	body.Genre = strings.TrimSpace(body.Genre)
+	// S1：歌名/歌手/语种/风格会被拼进磁盘文件名，路径分隔符可让改名逃出曲库目录，必须拒绝。
+	for _, part := range []string{body.Title, body.Artist, body.Language, body.Genre} {
+		if scanner.ContainsPathSeparator(part) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "歌名/歌手/语种/风格不能包含路径分隔符（/ 或 \\）"})
+			return
+		}
+	}
 
 	var oldFilename, oldFilepath string
 	if err := db.DB.QueryRow("SELECT filename, filepath FROM songs WHERE id=?", id).Scan(&oldFilename, &oldFilepath); err != nil {
@@ -545,13 +552,17 @@ func handleUpdateSong(w http.ResponseWriter, r *http.Request) {
 	renamed := false
 	newFilename, newFilepath := oldFilename, oldFilepath
 	if body.RenameFiles {
-		newBase := scanner.BuildFilenameAll(body.Artist, body.Title, body.Language, body.Genre, filepath.Ext(oldFilename))
+		// S1：保留原 filename 的来源目录前缀（如 library1/子目录/），只替换文件名部分。
+		newBase := scanner.FilenameDir(oldFilename) + scanner.BuildFilenameAll(body.Artist, body.Title, body.Language, body.Genre, filepath.Ext(oldFilename))
 		if newBase != oldFilename {
 			var cnt int64
 			db.DB.QueryRow("SELECT COUNT(*) FROM songs WHERE filename=? AND id<>?", newBase, id).Scan(&cnt)
 			if cnt == 0 {
-				newFilepath = filepath.Join(filepath.Dir(oldFilepath), newBase)
-				if err := os.Rename(oldFilepath, newFilepath); err != nil {
+				newFilepath = filepath.Join(filepath.Dir(oldFilepath), filepath.Base(newBase))
+				if fileExists(newFilepath) {
+					// 目标磁盘文件已存在：不覆盖，保持原名（元数据仍更新）。
+					logger.Warn("API", fmt.Sprintf("单曲改名跳过 %d: 目标文件已存在 %s", id, newFilepath))
+				} else if err := os.Rename(oldFilepath, newFilepath); err != nil {
 					logger.Warn("API", fmt.Sprintf("单曲改名失败 %d %s -> %s: %s", id, oldFilename, newBase, err.Error()))
 				} else {
 					renamed = true
@@ -601,6 +612,10 @@ func handleSongsBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	body.Language = strings.TrimSpace(body.Language)
 	body.Genre = strings.TrimSpace(body.Genre)
+	if scanner.ContainsPathSeparator(body.Language) || scanner.ContainsPathSeparator(body.Genre) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "语种/风格不能包含路径分隔符（/ 或 \\）"})
+		return
+	}
 
 	// 1) 读取目标歌曲（含 filepath，改名需要）
 	ph := strings.TrimSuffix(strings.Repeat("?,", len(body.IDs)), ",")
@@ -738,8 +753,14 @@ func handleSongsBatch(w http.ResponseWriter, r *http.Request) {
 					newBase = s.Filename
 					newPath = s.Filepath
 				} else {
-					newPath = filepath.Join(filepath.Dir(s.Filepath), base)
-					if err := os.Rename(s.Filepath, newPath); err != nil {
+					newPath = filepath.Join(filepath.Dir(s.Filepath), filepath.Base(base))
+					if fileExists(newPath) {
+						// S1：目标磁盘文件已存在时不覆盖，仅更新元数据。
+						logger.Warn("API", fmt.Sprintf("改名跳过 song=%d: 目标文件已存在 %s", s.ID, newPath))
+						skipped++
+						newBase = s.Filename
+						newPath = s.Filepath
+					} else if err := os.Rename(s.Filepath, newPath); err != nil {
 						logger.Warn("API", fmt.Sprintf("改名失败 song=%d %s -> %s: %s", s.ID, s.Filename, base, err.Error()))
 						skipped++
 						newBase = s.Filename
@@ -850,9 +871,9 @@ func handleArtists(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	type artistRow struct {
-		Artist     string `json:"artist"`
-		Count      int64  `json:"count"`
-		HasAvatar  bool   `json:"hasAvatar"`
+		Artist    string `json:"artist"`
+		Count     int64  `json:"count"`
+		HasAvatar bool   `json:"hasAvatar"`
 	}
 	out := make([]artistRow, 0)
 	for rows.Next() {
@@ -1012,7 +1033,7 @@ func handlePresetsDelete(w http.ResponseWriter, r *http.Request) {
 
 func handleHistory(w http.ResponseWriter, r *http.Request) {
 	rows, err := db.DB.Query(`
-		SELECT `+songCols+`, COUNT(h.id) as times_sung
+		SELECT ` + songCols + `, COUNT(h.id) as times_sung
 		FROM songs s JOIN history h ON s.id = h.song_id
 		GROUP BY s.id ORDER BY times_sung DESC, s.play_count DESC LIMIT 50`)
 	if err != nil {
@@ -1036,7 +1057,7 @@ func handleHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleCharts(w http.ResponseWriter, r *http.Request) {
-	rows, err := db.DB.Query("SELECT "+songColsPlain+" FROM songs WHERE play_count > 0 ORDER BY play_count DESC LIMIT 50")
+	rows, err := db.DB.Query("SELECT " + songColsPlain + " FROM songs WHERE play_count > 0 ORDER BY play_count DESC LIMIT 50")
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "查询失败"})
 		return
@@ -1458,14 +1479,14 @@ func handlePlayerSettingsSet(w http.ResponseWriter, r *http.Request) {
 // handlePlayerState 返回播放端状态：正在播放、下一曲、队列与设置（安卓 TV 轮询用）。
 func handlePlayerState(w http.ResponseWriter, r *http.Request) {
 	type item struct {
-		QueueID  int64  `json:"queue_id"`
-		SongID   int64  `json:"song_id"`
-		Title    string `json:"title"`
-		Artist   string `json:"artist"`
-		Filename string `json:"filename"`
+		QueueID     int64  `json:"queue_id"`
+		SongID      int64  `json:"song_id"`
+		Title       string `json:"title"`
+		Artist      string `json:"artist"`
+		Filename    string `json:"filename"`
 		AudioTracks *int64 `json:"audio_tracks"`
-		Status   string `json:"status"`
-		Nickname string `json:"nickname"`
+		Status      string `json:"status"`
+		Nickname    string `json:"nickname"`
 	}
 	rows, err := db.DB.Query(`
 		SELECT q.id, q.song_id, q.nickname, q.status,
