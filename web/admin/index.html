@@ -74,6 +74,7 @@ select option{color:#000}
 .row-acts{display:flex;gap:6px;justify-content:flex-end}
 .act-btn{padding:4px 10px;border-radius:8px;font-size:12px;border:none;cursor:pointer}
 .act-edit{background:rgba(54,217,247,.15);color:var(--cyan)}
+.act-cache{background:rgba(61,220,132,.15);color:#3ddc84}
 .act-del{background:rgba(255,79,155,.15);color:var(--pink)}
 .act-btn:hover{opacity:.8}
 
@@ -600,6 +601,7 @@ function render(list){
       <td>
         <div class="row-acts">
           <button class="act-btn act-edit" onclick="openEdit(${s.id})">编辑</button>
+          <button class="act-btn act-cache" onclick="cacheSong(${s.id},this)">缓存</button>
           <button class="act-btn act-del" onclick="delSong(${s.id},this)">删除</button>
         </div>
       </td>`;
@@ -682,6 +684,19 @@ async function saveEdit(){
   if(s){ s.title=title; s.artist=artist; s.language=language; s.genre=genre; if(d.filename) s.filename=d.filename; }
   render(allSongs);
   toast(renameFiles && !d.renamed ? '已保存 ✓（文件名未同步：新名已存在或改名失败）' : '已保存 ✓');
+}
+async function cacheSong(id, btn){
+  if(btn.disabled) return;
+  const oldText = btn.textContent;
+  btn.disabled = true; btn.textContent = '提交中…';
+  try{
+    const res = await fetch('/api/preload', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({song_id:id, manual:true})});
+    const j = await res.json().catch(()=>({}));
+    if(!res.ok){ toast(j.error || '缓存启动失败'); }
+    else if(j.status === 'cached'){ toast('该歌曲已缓存完成 ✓'); }
+    else{ toast('已开始后台缓存（手动任务不因离队取消，优先级低于当前播放与下一首预热）✓'); }
+  }catch(e){ toast('缓存请求失败'); }
+  btn.textContent = oldText; btn.disabled = false;
 }
 async function delSong(id, btn){
   if(!confirm('确认从曲库移除这首歌？（文件本身不会被删除）')) return;

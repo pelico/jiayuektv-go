@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -114,11 +115,54 @@ func (reg *Registry) HandleSinksGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sinks": reg.List()})
 }
 
+// 录音作品上传限制（防局域网内任意设备刷爆磁盘/并发 ffmpeg 拖垮服务器）：
+//   - 单次请求体上限 64 MiB（手机端最长录 10 分钟、32kHz PCM16 mono WAV 约 38MB，64MiB 留足余量）；
+//   - 作品目录总占用默认上限 1 GiB，可用环境变量 WORKS_MAX_TOTAL_MB 或 Works.MaxTotalBytes 覆盖；
+//   - 上传混音串行执行（wk.mu），同一时刻最多跑一个混音 ffmpeg。
+const DefaultMaxTotalBytes int64 = 1 << 30
+
+// MaxUploadBodyBytes 单次上传请求体上限（var 以便测试调小验证 413 分支）。
+var MaxUploadBodyBytes int64 = 64 << 20
+
 // Works 管理录音作品混音与查询。
 type Works struct {
 	Dir string
+	// MaxTotalBytes 作品目录总占用上限（<=0 时用 WORKS_MAX_TOTAL_MB 环境变量，再默认 1 GiB）。
+	MaxTotalBytes int64
+	// mu 串行化「配额检查 + 写临时文件 + ffmpeg 混音 + 入库」，同时防止并发上传挤爆磁盘或 CPU。
+	mu sync.Mutex
 	// SongLookup 测试可注入假歌曲；默认查 db。
 	SongLookup func(id int64) (filepathStr, title, artist string, err error)
+}
+
+func (wk *Works) maxTotalBytes() int64 {
+	if wk.MaxTotalBytes > 0 {
+		return wk.MaxTotalBytes
+	}
+	if v := strings.TrimSpace(os.Getenv("WORKS_MAX_TOTAL_MB")); v != "" {
+		if mb, err := strconv.ParseInt(v, 10, 64); err == nil && mb > 0 {
+			return mb << 20
+		}
+	}
+	return DefaultMaxTotalBytes
+}
+
+// dirSize 统计作品目录内现有文件总字节数（目录不存在按 0 计）。
+func (wk *Works) dirSize() int64 {
+	entries, err := os.ReadDir(wk.Dir)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			total += info.Size()
+		}
+	}
+	return total
 }
 
 func (wk *Works) lookupSong(id int64) (string, string, string, error) {
@@ -187,8 +231,13 @@ func WavDuration(path string) (float64, error) {
 // 人声落后伴奏 compMs（电视外放→空气传播→手机麦克风听到伴奏比真实进度晚），
 // 因此把伴奏往后延迟 compMs 与人声对齐（compMs<0 则改为延迟人声）。
 func (wk *Works) HandleUpload(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, MaxUploadBodyBytes)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		var mbErr *http.MaxBytesError
+		if errors.As(err, &mbErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "上传录音过大（单次请求上限 64MB）")
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "上传解析失败: "+err.Error())
 		return
 	}
@@ -221,12 +270,22 @@ func (wk *Works) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	file, _, err := r.FormFile("audio")
+	// 串行执行配额检查与混音：避免并发上传同时通过配额检查后把目录写超，也限制 ffmpeg 并发数。
+	wk.mu.Lock()
+	defer wk.mu.Unlock()
+
+	file, fh, err := r.FormFile("audio")
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "缺少 audio 录音文件")
 		return
 	}
 	defer file.Close()
+
+	maxTotal := wk.maxTotalBytes()
+	if used := wk.dirSize(); used+fh.Size > maxTotal {
+		writeErr(w, http.StatusInsufficientStorage, fmt.Sprintf("作品存储已满（已用 %dMB / 上限 %dMB），请先删除部分旧作品", used>>20, maxTotal>>20))
+		return
+	}
 
 	stamp := time.Now().UnixMilli()
 	voicePath := filepath.Join(wk.Dir, fmt.Sprintf("voice_%d.wav", stamp))
@@ -240,6 +299,11 @@ func (wk *Works) HandleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	_, copyErr := io.Copy(vf, file)
 	vf.Close()
+	if used := wk.dirSize(); copyErr == nil && used > maxTotal {
+		_ = os.Remove(voicePath)
+		writeErr(w, http.StatusInsufficientStorage, "作品存储已满，请先删除部分旧作品")
+		return
+	}
 	defer os.Remove(voicePath) // 人声中间产物混音后清理
 	if copyErr != nil {
 		writeErr(w, http.StatusInternalServerError, "保存录音失败")

@@ -258,7 +258,7 @@ func registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/works", voiceWorks.HandleList)
 	mux.HandleFunc("POST /api/works", voiceWorks.HandleUpload)
 	mux.HandleFunc("GET /api/works/{id}/file", voiceWorks.HandleFile)
-	mux.HandleFunc("DELETE /api/works/{id}", voiceWorks.HandleDelete)
+	mux.HandleFunc("DELETE /api/works/{id}", adm.RequireAuth(voiceWorks.HandleDelete))
 
 	// ---------- TV 滚动欢迎语 ----------
 	// GET /api/welcome（公开，TV 端读取）；PUT /api/admin/welcome（后台设置）
@@ -1626,7 +1626,7 @@ func handlePreload(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		SongID int64 `json:"song_id"`
 		// Manual=true 表示用户在界面上手动点「缓存」（S4）：任务不因不在队列被取消。
-		// 旧客户端不传时按下一首预热处理（队列任务）。
+		// 旧客户端不传时按下一首预热处理（TaskPreload 中优先级，低于当前播放 TaskPlay）。
 		Manual bool `json:"manual"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
@@ -1648,7 +1648,7 @@ func handlePreload(w http.ResponseWriter, r *http.Request) {
 		writeOK(w, map[string]any{"ok": true, "song_id": song.ID, "status": "cached"})
 		return
 	}
-	ensure := h.Ensure
+	ensure := h.EnsurePreload
 	if body.Manual {
 		ensure = h.EnsureManual
 	}
