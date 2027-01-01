@@ -53,6 +53,7 @@ var (
 	voiceMu         sync.Mutex
 	voiceLastSwitch = map[string]time.Time{}
 	scanMu          sync.Mutex // 1.0.4：扫描互斥，防并发扫描
+	queueMu         sync.Mutex // S3：点歌/切歌/置顶/删队互斥，保证队列状态机原子性
 )
 
 func main() {
@@ -1364,8 +1365,7 @@ func handleQueueAdd(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
-	_, err := getSongByID(body.SongID)
-	if err != nil {
+	if _, err := getSongByID(body.SongID); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "歌曲不存在"})
 		return
 	}
@@ -1373,37 +1373,66 @@ func handleQueueAdd(w http.ResponseWriter, r *http.Request) {
 		body.Nickname = "匿名歌手"
 	}
 
+	// S3：查重、入队、play_count、首曲进入 playing 在同一事务内完成，
+	// 并由 queueMu 串行化，避免并发点歌出现多首 playing / 重复入队。
+	queueMu.Lock()
+	tx, err := db.DB.Begin()
+	if err != nil {
+		queueMu.Unlock()
+		logger.Error("API", "点歌失败: "+err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "点歌失败"})
+		return
+	}
 	// 重复点歌拦截：同一首歌已在播放或等待中，不重复加入队列。
 	var dup int64
-	_ = db.DB.QueryRow("SELECT COUNT(*) FROM queue WHERE status IN ('playing','waiting') AND song_id=?", body.SongID).Scan(&dup)
+	_ = tx.QueryRow("SELECT COUNT(*) FROM queue WHERE status IN ('playing','waiting') AND song_id=?", body.SongID).Scan(&dup)
 	if dup > 0 {
+		_ = tx.Rollback()
+		queueMu.Unlock()
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "这首歌已在队列中"})
 		return
 	}
-
-	res, err := db.DB.Exec("INSERT INTO queue (song_id,nickname) VALUES (?,?)", body.SongID, body.Nickname)
+	res, err := tx.Exec("INSERT INTO queue (song_id,nickname) VALUES (?,?)", body.SongID, body.Nickname)
 	if err != nil {
+		_ = tx.Rollback()
+		queueMu.Unlock()
 		logger.Error("API", "点歌失败: "+err.Error())
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "点歌失败"})
 		return
 	}
 	newID, _ := res.LastInsertId()
-
-	_, _ = db.DB.Exec("UPDATE songs SET play_count=play_count+1 WHERE id=?", body.SongID)
-
+	if _, err := tx.Exec("UPDATE songs SET play_count=play_count+1 WHERE id=?", body.SongID); err != nil {
+		logger.Warn("API", "点歌更新 play_count 失败: "+err.Error())
+	}
 	// 队列为空时，新点的歌直接进入播放状态。
 	var playing int64
-	err = db.DB.QueryRow("SELECT id FROM queue WHERE status='playing' LIMIT 1").Scan(&playing)
+	err = tx.QueryRow("SELECT id FROM queue WHERE status='playing' LIMIT 1").Scan(&playing)
 	if err == sql.ErrNoRows {
-		_, _ = db.DB.Exec("UPDATE queue SET status='playing' WHERE id=?", newID)
+		if _, e := tx.Exec("UPDATE queue SET status='playing' WHERE id=?", newID); e != nil {
+			logger.Error("API", "点歌进入播放状态失败: "+e.Error())
+		}
 	}
+	if err := tx.Commit(); err != nil {
+		queueMu.Unlock()
+		logger.Error("API", "点歌提交失败: "+err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "点歌失败"})
+		return
+	}
+	queueMu.Unlock()
 
 	broadcastQueue()
 	writeOK(w, map[string]any{"ok": true, "id": newID})
 }
 
 func handleQueueNext(w http.ResponseWriter, r *http.Request) {
-	// 当前播放 → done + 写入历史。
+	// S3：可选当前 queue_id。多播放端同时收到 ended/遥控指令时，只有正在播放这首歌的
+	// 客户端携带的 queue_id 与当前 playing 一致才推进，避免一次切歌连跳两首。
+	var body struct {
+		QueueID int64 `json:"queue_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
+	queueMu.Lock()
 	var cur struct {
 		ID       int64
 		SongID   int64
@@ -1411,28 +1440,57 @@ func handleQueueNext(w http.ResponseWriter, r *http.Request) {
 	}
 	err := db.DB.QueryRow("SELECT id, song_id, nickname FROM queue WHERE status='playing' ORDER BY id LIMIT 1").
 		Scan(&cur.ID, &cur.SongID, &cur.Nickname)
-	if err == nil {
-		_, _ = db.DB.Exec("UPDATE queue SET status='done' WHERE id=?", cur.ID)
-		_, _ = db.DB.Exec("INSERT INTO history (song_id,nickname) VALUES (?,?)", cur.SongID, cur.Nickname)
+	if body.QueueID > 0 {
+		if err != nil || cur.ID != body.QueueID {
+			queueMu.Unlock()
+			logger.Info("API", fmt.Sprintf("忽略过期的切歌请求: 客户端 queue_id=%d，当前无匹配的 playing 记录", body.QueueID))
+			writeOK(w, map[string]any{"ok": true, "ignored": true})
+			return
+		}
+	}
+
+	tx, err := db.DB.Begin()
+	if err != nil {
+		queueMu.Unlock()
+		logger.Error("API", "切歌失败: "+err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "切歌失败"})
+		return
+	}
+	if cur.ID > 0 {
+		if _, e := tx.Exec("UPDATE queue SET status='done' WHERE id=?", cur.ID); e != nil {
+			logger.Error("API", "切歌标记完成失败: "+e.Error())
+		}
+		if _, e := tx.Exec("INSERT INTO history (song_id,nickname) VALUES (?,?)", cur.SongID, cur.Nickname); e != nil {
+			logger.Error("API", "切歌写入历史失败: "+e.Error())
+		}
 	}
 
 	// 下一首 waiting 中最靠前的（置顶优先）进入播放。
 	var nxtID int64
-	err = db.DB.QueryRow("SELECT id FROM queue WHERE status='waiting' ORDER BY is_top DESC, id ASC LIMIT 1").Scan(&nxtID)
+	err = tx.QueryRow("SELECT id FROM queue WHERE status='waiting' ORDER BY is_top DESC, id ASC LIMIT 1").Scan(&nxtID)
 	if err == nil {
-		_, _ = db.DB.Exec("UPDATE queue SET status='playing' WHERE id=?", nxtID)
+		if _, e := tx.Exec("UPDATE queue SET status='playing' WHERE id=?", nxtID); e != nil {
+			logger.Error("API", "切歌设置下一首失败: "+e.Error())
+		}
 	} else if err == sql.ErrNoRows && playerAutoplayRandom() {
 		// 队列已空且开启「播完随机播放」：随机挑一首进入播放。
 		// 安卓 TV 播完调用本接口即可按设置自动续播。
 		var sid int64
-		if e2 := db.DB.QueryRow("SELECT id FROM songs ORDER BY RANDOM() LIMIT 1").Scan(&sid); e2 == nil {
-			if res, e3 := db.DB.Exec("INSERT INTO queue (song_id, nickname, status) VALUES (?, ?, 'playing')", sid, "随机播放"); e3 == nil {
+		if e2 := tx.QueryRow("SELECT id FROM songs ORDER BY RANDOM() LIMIT 1").Scan(&sid); e2 == nil {
+			if res, e3 := tx.Exec("INSERT INTO queue (song_id, nickname, status) VALUES (?, ?, 'playing')", sid, "随机播放"); e3 == nil {
 				if id, _ := res.LastInsertId(); id > 0 {
-					_, _ = db.DB.Exec("UPDATE songs SET play_count=play_count+1 WHERE id=?", sid)
+					_, _ = tx.Exec("UPDATE songs SET play_count=play_count+1 WHERE id=?", sid)
 				}
 			}
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		queueMu.Unlock()
+		logger.Error("API", "切歌提交失败: "+err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "切歌失败"})
+		return
+	}
+	queueMu.Unlock()
 
 	broadcastQueue()
 	writeOK(w, map[string]bool{"ok": true})
@@ -1613,6 +1671,7 @@ func handleQueueTop(w http.ResponseWriter, r *http.Request) {
 	}
 	// 修复：先把所有非播放中的置顶标记清空，再置顶当前这首，保证同一时刻
 	// 只有一首歌处于置顶状态，每次点击都确实生效。
+	queueMu.Lock()
 	tx, err := db.DB.Begin()
 	if err == nil {
 		_, _ = tx.Exec("UPDATE queue SET is_top=0 WHERE status!='playing'")
@@ -1621,6 +1680,7 @@ func handleQueueTop(w http.ResponseWriter, r *http.Request) {
 			logger.Error("API", "置顶失败: "+err.Error())
 		}
 	}
+	queueMu.Unlock()
 	broadcastQueue()
 	writeOK(w, map[string]bool{"ok": true})
 }
@@ -1630,7 +1690,9 @@ func handleQueueDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	queueMu.Lock()
 	_, _ = db.DB.Exec("DELETE FROM queue WHERE id=?", id)
+	queueMu.Unlock()
 	broadcastQueue()
 	writeOK(w, map[string]bool{"ok": true})
 }

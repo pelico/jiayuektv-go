@@ -469,7 +469,13 @@ function queueDel(id,ev){
   fetch('/api/queue/'+id,{method:'DELETE'}).catch(()=>{});
 }
 
-player.addEventListener('ended',()=>{ fetch('/api/queue/next',{method:'POST'}).catch(()=>{}); });
+player.addEventListener('ended',()=>{ nextQueue(); });
+
+// S3：切歌带上当前 playing 的 queue_id，多播放端并发 next 时服务端只放行一次。
+function nextQueue(){
+  const body=currentQueueId?JSON.stringify({queue_id:currentQueueId}):'{}';
+  fetch('/api/queue/next',{method:'POST',headers:{'Content-Type':'application/json'},body}).catch(()=>{});
+}
 
 // 本地按钮：直接执行 + 广播状态（不依赖 WS 回环，PAD/手机收到 control 是远程指令）。
 function togglePlay(){
@@ -482,7 +488,7 @@ function doRepeat(){
   sendState();
 }
 function doNext(){
-  fetch('/api/queue/next',{method:'POST'}).catch(()=>{});
+  nextQueue();
 }
 function doVolume(d){
   player.volume = Math.max(0, Math.min(1, (player.volume||0) + d*0.1));
@@ -636,7 +642,7 @@ function handleControl(action, msg){
     case 'repeat':
       try{ if(player.readyState>=1) player.currentTime=0; }catch(e){}
       player.play().catch(()=>{}); sendState(); break;
-    case 'next': fetch('/api/queue/next',{method:'POST'}).catch(()=>{}); break;
+    case 'next': nextQueue(); break;
     case 'volume_up': player.volume=Math.min(1,player.volume+0.1); break;
     case 'volume_down': player.volume=Math.max(0,player.volume-0.1); break;
     case 'eq':

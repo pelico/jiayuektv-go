@@ -189,6 +189,8 @@ public class MainActivity extends AppCompatActivity {
     };
 
     private volatile long playingSongId = -1;
+    /** 当前正在播放的队列记录 id（/api/player/state playing.queue_id），切歌时带给服务端防重复推进（S3）。 */
+    private volatile long playingQueueId = -1;
     // 直连模式本首歌是否进入过真正播放（watchdog 据此避免暂停恢复失败被误判回退 HLS）
     private volatile boolean directEverPlayed = false;
     // HLS 模式本首歌是否进入过真正播放（HLS 看门狗据此避免已播后误重载）
@@ -733,8 +735,10 @@ public class MainActivity extends AppCompatActivity {
                 long sid = -1;
                 String title = "", artist = "", ntitle = "", nartist = "";
                 long nid = -1;
+                long qid = -1;
                 if (playing != null) {
                     sid = playing.optLong("song_id");
+                    qid = playing.optLong("queue_id", -1);
                     title = playing.optString("title", "");
                     artist = playing.optString("artist", "");
                 }
@@ -745,10 +749,12 @@ public class MainActivity extends AppCompatActivity {
                     nartist = next.optString("artist", "");
                 }
                 final long fSid = sid;
+                final long fQid = qid;
                 final String fTitle = title, fArtist = artist, fNTitle = ntitle, fNArtist = nartist;
                 final long fNid = nid;
                 ui.post(() -> {
                     applyFillScreen(); // 每轮轮询应用画面缩放：VLC 视频尺寸就绪后自动生效
+                    playingQueueId = fQid;
                     onState(fSid, fTitle, fArtist, fNTitle, fNArtist, fNid);
                 });
             } catch (Exception e) {
@@ -783,6 +789,7 @@ public class MainActivity extends AppCompatActivity {
             showIdle();
             tvInfo.setText("请点歌");
             playingSongId = -1;
+            playingQueueId = -1;
             userPaused = false;
             btnPlay.setText("暂停");
             if (picker != null) picker.setPaused(false);
@@ -937,9 +944,13 @@ public class MainActivity extends AppCompatActivity {
         long now = System.currentTimeMillis();
         if (now - lastNextAt < 800) return; // 防抖：800ms 内重复切歌忽略（防遥控连点跳多首）
         lastNextAt = now;
+        final long qid = playingQueueId;
+        playingQueueId = -1; // 切歌请求发出后旧 queue_id 失效，等待下一轮 state 刷新
         exec.execute(() -> {
             try {
-                Api.post("/api/queue/next", new JSONObject());
+                JSONObject body = new JSONObject();
+                if (qid > 0) body.put("queue_id", qid);
+                Api.post("/api/queue/next", body);
             } catch (Exception ignored) {
             }
         });

@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"ktvhome/internal/db"
+	"ktvhome/internal/ws"
 )
 
 func initTestDB(t *testing.T) string {
@@ -18,6 +20,7 @@ func initTestDB(t *testing.T) string {
 	if err := db.Init(dir); err != nil {
 		t.Fatal(err)
 	}
+	hub = ws.NewHub()
 	t.Cleanup(func() { db.DB.Close() })
 	return dir
 }
@@ -93,4 +96,102 @@ func TestUpdateSongRejectsSeparator(t *testing.T) {
 func itoaTest(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func insertSongs(t *testing.T, n int) []int64 {
+	t.Helper()
+	ids := make([]int64, 0, n)
+	for i := 0; i < n; i++ {
+		res, err := db.DB.Exec("INSERT INTO songs (title, artist, filename, filepath) VALUES (?,?,?,?)",
+			"歌"+itoaTest(int64(i)), "歌手", "f"+itoaTest(int64(i))+".mp4", "/tmp/f"+itoaTest(int64(i))+".mp4")
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// TestQueueAddConcurrentSinglePlaying 验证空队列并发点歌只有一首 playing（S3）。
+func TestQueueAddConcurrentSinglePlaying(t *testing.T) {
+	initTestDB(t)
+	ids := insertSongs(t, 12)
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Add(1)
+		go func(songID int64) {
+			defer wg.Done()
+			body := `{"song_id":` + itoaTest(songID) + `,"nickname":"n"}`
+			req := httptest.NewRequest(http.MethodPost, "/api/queue", strings.NewReader(body))
+			w := httptest.NewRecorder()
+			handleQueueAdd(w, req)
+		}(id)
+	}
+	wg.Wait()
+	var playing, waiting int
+	_ = db.DB.QueryRow("SELECT COUNT(*) FROM queue WHERE status='playing'").Scan(&playing)
+	_ = db.DB.QueryRow("SELECT COUNT(*) FROM queue WHERE status='waiting'").Scan(&waiting)
+	if playing != 1 || waiting != len(ids)-1 {
+		t.Fatalf("playing=%d waiting=%d, want 1/%d", playing, waiting, len(ids)-1)
+	}
+}
+
+// TestQueueNextConcurrentSameQueueID 验证两个并发 next 携带同一 queue_id 只前进一首（S3）。
+func TestQueueNextConcurrentSameQueueID(t *testing.T) {
+	initTestDB(t)
+	ids := insertSongs(t, 3)
+	for _, id := range ids {
+		body := `{"song_id":` + itoaTest(id) + `}`
+		req := httptest.NewRequest(http.MethodPost, "/api/queue", strings.NewReader(body))
+		handleQueueAdd(httptest.NewRecorder(), req)
+	}
+	var curQueueID int64
+	if err := db.DB.QueryRow("SELECT id FROM queue WHERE status='playing'").Scan(&curQueueID); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"queue_id":` + itoaTest(curQueueID) + `}`
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/api/queue/next", strings.NewReader(body))
+			handleQueueNext(httptest.NewRecorder(), req)
+		}()
+	}
+	wg.Wait()
+	var done, playing int
+	_ = db.DB.QueryRow("SELECT COUNT(*) FROM queue WHERE status='done'").Scan(&done)
+	_ = db.DB.QueryRow("SELECT COUNT(*) FROM queue WHERE status='playing'").Scan(&playing)
+	if done != 1 || playing != 1 {
+		t.Fatalf("done=%d playing=%d, want 1/1", done, playing)
+	}
+	// 第二首 waiting 应成为新的 playing。
+	var playingSong int64
+	_ = db.DB.QueryRow("SELECT song_id FROM queue WHERE status='playing'").Scan(&playingSong)
+	if playingSong != ids[1] {
+		t.Fatalf("playing song=%d, want %d (只应前进一首)", playingSong, ids[1])
+	}
+}
+
+// TestQueueNextLegacyWithoutQueueID 验证旧客户端不带 queue_id 仍可切歌（API 兼容）。
+func TestQueueNextLegacyWithoutQueueID(t *testing.T) {
+	initTestDB(t)
+	ids := insertSongs(t, 2)
+	for _, id := range ids {
+		req := httptest.NewRequest(http.MethodPost, "/api/queue", strings.NewReader(`{"song_id":`+itoaTest(id)+`}`))
+		handleQueueAdd(httptest.NewRecorder(), req)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/queue/next", strings.NewReader("{}"))
+	w := httptest.NewRecorder()
+	handleQueueNext(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d", w.Code)
+	}
+	var playingSong int64
+	_ = db.DB.QueryRow("SELECT song_id FROM queue WHERE status='playing'").Scan(&playingSong)
+	if playingSong != ids[1] {
+		t.Fatalf("playing=%d want %d", playingSong, ids[1])
+	}
 }
