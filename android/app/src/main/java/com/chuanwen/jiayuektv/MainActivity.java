@@ -83,8 +83,8 @@ public class MainActivity extends AppCompatActivity {
     private static final long QR_DURATION = 8000;     // 二维码展示时长
     private static final long PRELOAD_POSITION_MS = 30000; // 播放超过 30s 预热下一首
     private static final long DIRECT_WATCHDOG_MS = 10000;  // 直连起播看门狗：10s 未起播视为不支持
-    private static final long HLS_WATCHDOG_MS = 15000;      // HLS 起播看门狗：15s 未真正起播（卡 BUFFERING）视为加载异常
-    private static final int HLS_WATCHDOG_MAX_TRIES = 2;    // HLS 看门狗最大重载次数，超限切下一首
+    private static final long HLS_WATCHDOG_MS = 30000;      // HLS 起播看门狗：30s 未真正起播（卡 BUFFERING）视为加载异常
+    private static final int HLS_WATCHDOG_MAX_TRIES = 8;    // HLS 看门狗最大重载次数（约 4 分钟）：首播新歌服务端要转码，慢主机可能需 1-2 分钟
 
     private PlayerCore core;
     private String coreKind = "media3";   // 当前活动内核
