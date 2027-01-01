@@ -627,7 +627,9 @@ func (h *HLS) buildAudioRendition(src, dir string, track int64, songTag string, 
 	}
 
 	t1 := time.Now()
-	args := append(append([]string{}, common...), append([]string{"-c:a", "aac", "-b:a", "192k"}, out...)...)
+	// aac_coder fast：native aac 编码默认 twoloop 很慢（弱主机上 3 分钟歌曲要 90s），
+	// fast 约快一倍，听感差异在 KTV 场景可忽略。
+	args := append(append([]string{}, common...), append([]string{"-c:a", "aac", "-b:a", "192k", "-aac_coder", "fast"}, out...)...)
 	if err := runFFmpegFor(songID, args...); err != nil {
 		return err
 	}
