@@ -11,25 +11,25 @@ import (
 )
 
 type Config struct {
-	Port               string   // 监听端口，默认 8080
-	DataDir            string   // 数据目录（数据库/封面），默认 /data
-	MVDir              string   // 主本地曲库根目录（=MVDirs[0]，兼容旧引用）
-	MVDirs             []string // 1.0.4：本地曲库根目录列表（MV_DIR 冒号分隔）
-	MVNetDir           string   // 网盘曲库根目录，默认 /mv-net（下辖多个网盘曲库子目录）
-	HLSDir             string   // HLS 转码缓存目录，默认 {DataDir}/hls
-	VAAPIDevice        string   // VAAPI 渲染节点路径，默认 /dev/dri/renderD128（可空则自动探测）
-	HLSCacheMaxAgeDays int      // HLS 缓存过期天数，默认 3
-	AdminPassword      string   // 1.2.0：预置管理员密码（仅首次未设密码时生效），默认空
-	SingerDir          string   // 主歌手头像目录（=SingerDirs[0]，兼容旧引用）
-	SingerDirs         []string // 1.0.4：歌手头像目录列表（SINGER_DIR 冒号分隔）
-	NVENCEnabled       string   // 1.2.0：NVIDIA NVENC 硬件编码开关，auto|on|off，默认 auto
-	TranscodeConcurrency int    // 1.0.4：同时最多允许的 ffmpeg 转码任务数（HLS 转码 + 直连转码共用），按 CPU 核心数自动计算
+	Port                 string   // 监听端口，默认 8080
+	DataDir              string   // 数据目录（数据库/封面），默认 /data
+	MVDir                string   // 主本地曲库根目录（=MVDirs[0]，兼容旧引用）
+	MVDirs               []string // 1.0.4：本地曲库根目录列表（MV_DIR 冒号分隔）
+	MVNetDir             string   // 网盘曲库根目录，默认 /mv-net（下辖多个网盘曲库子目录）
+	HLSDir               string   // HLS 转码缓存目录，默认 {DataDir}/hls
+	VAAPIDevice          string   // VAAPI 渲染节点路径，默认 /dev/dri/renderD128（可空则自动探测）
+	HLSCacheMaxAgeDays   int      // HLS 缓存过期天数，默认 3
+	AdminPassword        string   // 1.2.0：预置管理员密码（仅首次未设密码时生效），默认空
+	SingerDir            string   // 主歌手头像目录（=SingerDirs[0]，兼容旧引用）
+	SingerDirs           []string // 1.0.4：歌手头像目录列表（SINGER_DIR 冒号分隔）
+	NVENCEnabled         string   // 1.2.0：NVIDIA NVENC 硬件编码开关，auto|on|off，默认 auto
+	TranscodeConcurrency int      // 1.0.4：同时最多允许的 ffmpeg 转码任务数（HLS 转码 + 直连转码共用），按 CPU 核心数自动计算
 	// 以下为 armv7/低功耗设备改造项（均可通过环境变量覆盖，默认值与上游一致）。
-	X264Preset     string // Tier3 libx264 预设，默认 veryfast
-	X264CRF        string // Tier3 libx264 CRF，默认 20
-	X264Threads    int    // Tier3 libx264 线程数（-threads），0=ffmpeg 自动按核数
-	TranscodeSerial bool  // 1=视频轨与各音频轨串行转码（单任务内只跑 1 个 ffmpeg 进程）
-	MemoryLimitMB  int64  // 软内存上限（debug.SetMemoryLimit），0=不设置
+	X264Preset      string // Tier3 libx264 预设，默认 veryfast
+	X264CRF         string // Tier3 libx264 CRF，默认 20
+	X264Threads     int    // Tier3 libx264 线程数（-threads），0=ffmpeg 自动按核数
+	TranscodeSerial bool   // 1=视频轨与各音频轨串行转码（单任务内只跑 1 个 ffmpeg 进程）
+	MemoryLimitMB   int64  // 软内存上限（debug.SetMemoryLimit），0=不设置
 }
 
 func Load() *Config {
@@ -88,13 +88,17 @@ func (c *Config) Resolve() {
 	}
 }
 
-// autoTranscodeConcurrency 根据 CPU 核心数自动计算转码并发数：并发=核心数
-//（1核=1、2核=2…8核=8），8 核以上封顶 8。容器内 runtime.NumCPU() 返回的是
-// 容器被分配到的核数（Go 1.19+ 读取 cgroup 配额），可自动适配 Docker 限制。
+// autoTranscodeConcurrency 根据 CPU 核心数自动计算转码并发数（S7）：
+// 默认封顶 2（弱主机上 3 个并发 ffmpeg 会内存/CPU 双爆）。1 核=1、2 核及以上=2，
+// 需要更高并发可用 TRANSCODE_CONCURRENCY 显式指定。容器内 runtime.NumCPU()
+// 返回的是容器被分配到的核数（Go 1.19+ 读取 cgroup 配额），可自动适配 Docker 限制。
 func autoTranscodeConcurrency() int {
 	n := runtime.NumCPU()
-	if n > 8 {
-		return 8
+	if n > 2 {
+		return 2
+	}
+	if n < 1 {
+		return 1
 	}
 	return n
 }

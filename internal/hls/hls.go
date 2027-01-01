@@ -93,6 +93,10 @@ type HLS struct {
 	buildingMu sync.Mutex
 	building   map[int64]TaskKind
 
+	// sem 带优先级的转码并发信号量（S7）：TaskQueue 高优先级、TaskManual 低优先级；
+	// nil 表示不限制并发（TranscodeConcurrency<=0）。
+	sem *prioSem
+
 	errMu       sync.Mutex
 	buildErrors map[int64]error
 }
@@ -121,10 +125,65 @@ func isAbortErr(err error) bool {
 // AMD 核显/独显(radeonsi)、常见 N 卡开源驱动布局。
 var vaapiDeviceCandidates = []string{"/dev/dri/renderD128", "/dev/dri/renderD129", "/dev/dri/card0"}
 
-// TranscodeSem 全局转码并发信号量（1.0.4）：限制同时运行的 ffmpeg 转码任务数
-// （HLS 转码 + 直连多音轨重新封装共用），防止小 CPU（NAS/低端主机）被多房间
-// 同时切歌打满。由 New 按 cfg.TranscodeConcurrency 初始化；容量 0 表示不限制。
-var TranscodeSem chan struct{}
+// prioSem 带优先级的转码并发信号量（S7）：当前播放/等待队列歌曲的转码任务
+// （high）优先于手动缓存/预热任务（low）获得槽位——低优先级任务不会抢占
+// 正在点歌的房间，也不会让正在播放的歌排队等缓存。
+type prioSem struct {
+	mu    sync.Mutex
+	cap   int
+	used  int
+	highQ []chan struct{} // 高优先级等待队列（FIFO）
+	lowQ  []chan struct{} // 低优先级等待队列（FIFO）
+}
+
+func newPrioSem(capacity int) *prioSem {
+	if capacity < 1 {
+		capacity = 1
+	}
+	return &prioSem{cap: capacity}
+}
+
+// acquire 获取一个槽位。high=true 为队列任务（当前歌/预热），false 为手动缓存。
+// 队列非空时不允许任何任务插队；释放时优先唤醒高优先级等待者。
+func (p *prioSem) acquire(high bool) {
+	p.mu.Lock()
+	if p.used < p.cap && len(p.highQ) == 0 && (high || len(p.lowQ) == 0) {
+		p.used++
+		p.mu.Unlock()
+		return
+	}
+	ch := make(chan struct{}, 1)
+	if high {
+		p.highQ = append(p.highQ, ch)
+	} else {
+		p.lowQ = append(p.lowQ, ch)
+	}
+	p.mu.Unlock()
+	<-ch // release 把槽位直接移交（used 保持不变）
+}
+
+// release 归还一个槽位：有等待者时直接移交槽位，否则归还计数。
+func (p *prioSem) release() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.highQ) > 0 {
+		ch := p.highQ[0]
+		p.highQ = p.highQ[1:]
+		ch <- struct{}{}
+		return
+	}
+	if len(p.lowQ) > 0 {
+		ch := p.lowQ[0]
+		p.lowQ = p.lowQ[1:]
+		ch <- struct{}{}
+		return
+	}
+	p.used--
+}
+
+// TranscodeSem 全局转码并发信号量：已替换为 HLS 实例内的带优先级信号量 sem（S7）。
+// 直连流不再占用转码槽位（直连重封装在 main.go 用独立的 directSem 限并发）。
+var TranscodeSem chan struct{} // 兼容保留（恒为 nil），旧引用处已全部迁移
 
 func New(dir, vaapiDevice string, maxAgeDays int, nvenc string, transcodeConcurrency int) *HLS {
 	return NewWithOptions(dir, vaapiDevice, maxAgeDays, nvenc, transcodeConcurrency, Options{})
@@ -141,10 +200,7 @@ func NewWithOptions(dir, vaapiDevice string, maxAgeDays int, nvenc string, trans
 	if opts.X264CRF == "" {
 		opts.X264CRF = "20"
 	}
-	if transcodeConcurrency > 0 {
-		TranscodeSem = make(chan struct{}, transcodeConcurrency)
-	}
-	return &HLS{
+	h := &HLS{
 		Dir:         dir,
 		VAAPIDevice: vaapiDevice,
 		MaxAgeDays:  maxAgeDays,
@@ -153,6 +209,10 @@ func NewWithOptions(dir, vaapiDevice string, maxAgeDays int, nvenc string, trans
 		building:    make(map[int64]TaskKind),
 		buildErrors: make(map[int64]error),
 	}
+	if transcodeConcurrency > 0 {
+		h.sem = newPrioSem(transcodeConcurrency)
+	}
+	return h
 }
 
 // resolveDevice 返回实际可用的 VAAPI 设备节点：
@@ -241,9 +301,23 @@ func probeFirstKeyframeTime(filepath string) float64 {
 	return f
 }
 
-// runFFmpegTimeout 单条 ffmpeg 命令的最长执行时间：超过视为进程僵死/源网络卡死，
-// 强制 kill 释放 building 标记（此前死任务会永久占用，导致后续请求全部"复用死任务"不播放）。
-const runFFmpegTimeout = 5 * time.Minute
+// runFFmpegTimeout 单条 ffmpeg 命令的兜底最长执行时间（S5）：
+// 之前 5 分钟硬超时会让弱 CPU 软编长 MV 反复超时重来、永远转不完。
+// 现在主要靠 runFFmpegFor 的「输出无进展卡死检测」（watchDir 无新分片/文件变化
+// 超过 ffmpegStallTimeout 即判卡死终止），本上限只作为兜底，放宽到 40 分钟。
+const runFFmpegTimeout = 40 * time.Minute
+
+// ffmpegStallTimeout 卡死判定窗口（S5）：输出目录在这么长时间内没有任何文件
+// 变化（新分片/大小或 mtime 变化）则视为 ffmpeg 僵死（源不可读/进程卡死），
+// 强制终止。可用 HLS_STALL_TIMEOUT_MS 环境变量调整（网盘 strm 源网络很慢时可调大）。
+var ffmpegStallTimeout = func() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("HLS_STALL_TIMEOUT_MS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 10_000 {
+			return time.Duration(n) * time.Millisecond
+		}
+	}
+	return 120 * time.Second
+}()
 
 // queueCheckInterval 队列任务检查歌曲是否仍在队列的间隔（测试可调小）。
 var queueCheckInterval = 5 * time.Second
@@ -310,7 +384,10 @@ func withLibvaEnv() []string {
 // runFFmpegFor 执行 ffmpeg（同 runFFmpeg），随任务上下文支持取消：
 // 任务被取消（离队）或单条命令超时即终止 ffmpeg，并返回哨兵错误，
 // 调用方据此立即结束整个任务，不再降级重试其它编码档位。
-func runFFmpegFor(taskCtx context.Context, leftQueue *atomic.Bool, args ...string) error {
+// S5：watchDir 非空时启用卡死检测——输出目录在 ffmpegStallTimeout 内没有任何
+// 文件变化（新分片/m3u8 刷新/大小或 mtime 变化）即判定 ffmpeg 僵死并终止，
+// 替代此前一刀切的 5 分钟硬超时（弱 CPU 软编长 MV 会被误杀且反复重来）。
+func runFFmpegFor(taskCtx context.Context, leftQueue *atomic.Bool, watchDir string, args ...string) error {
 	ctx, cancel := context.WithTimeout(taskCtx, runFFmpegTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binpath.Resolve("ffmpeg"), args...)
@@ -322,11 +399,54 @@ func runFFmpegFor(taskCtx context.Context, leftQueue *atomic.Bool, args ...strin
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	// S5 卡死看门狗：轮询输出目录快照，无变化超过窗口即终止。
+	var stalled atomic.Bool
+	if watchDir != "" {
+		watchDone := make(chan struct{})
+		watchStop := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			t := time.NewTicker(10 * time.Second)
+			defer t.Stop()
+			last := snapDir(watchDir) // 初值含启动时刻的目录状态
+			lastChange := time.Now()  // 首个输出出现前按窗口整段计时（容忍慢源起播探测）
+			for {
+				select {
+				case <-watchStop:
+					return
+				case <-t.C:
+					cur := snapDir(watchDir)
+					if !sameSnap(cur, last) {
+						last = cur
+						lastChange = time.Now()
+						continue
+					}
+					if time.Since(lastChange) > ffmpegStallTimeout {
+						logger.Warn("TRANSCODE", fmt.Sprintf("ffmpeg 输出目录 %s 已 %s 无任何文件变化，判定卡死并终止（可用 HLS_STALL_TIMEOUT_MS 调整）", watchDir, ffmpegStallTimeout))
+						stalled.Store(true)
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+		defer func() {
+			select {
+			case <-watchDone: // 看门狗已因卡死自行退出
+			default:
+				close(watchStop)
+				<-watchDone
+			}
+		}()
+	}
 	b, _ := io.ReadAll(stderr)
 	if err := cmd.Wait(); err != nil {
 		tail := string(b)
 		if len(tail) > 4000 {
 			tail = tail[len(tail)-4000:]
+		}
+		if stalled.Load() {
+			return fmt.Errorf("%w（输出 %s 无进展，疑似僵死）: %s", errTranscodeTimeout, ffmpegStallTimeout, tail)
 		}
 		if leftQueue != nil && leftQueue.Load() {
 			return fmt.Errorf("%w: %s", errTranscodeCanceled, tail)
@@ -340,6 +460,37 @@ func runFFmpegFor(taskCtx context.Context, leftQueue *atomic.Bool, args ...strin
 		return fmt.Errorf("ffmpeg exit %v: %s", err, tail)
 	}
 	return nil
+}
+
+// snapDir 采集输出目录快照：文件名 -> (大小, mtime)。目录不存在/读取失败返回空表
+// （ffmpeg 启动初期目录可能尚未创建，属正常状态）。
+func snapDir(dir string) map[string]int64 {
+	m := make(map[string]int64)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return m
+	}
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		m[e.Name()] = info.Size() ^ info.ModTime().UnixNano()
+	}
+	return m
+}
+
+// sameSnap 判断两次快照是否一致（任何文件的新增/删除/大小或 mtime 变化都算进展）。
+func sameSnap(a, b map[string]int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
 }
 
 // hlsOutArgs 生成 HLS 输出参数。使用 event 播放列表：ffmpeg 随分片产出
@@ -525,7 +676,7 @@ func (h *HLS) buildVideoRendition(ctx context.Context, leftQueue *atomic.Bool, s
 		// 必须显式指定 h264_mp4toannexb：部分 mp4 的 codec_tag 不规范，ffmpeg 不会
 		// 自动插入该 bsf，直拷贝出的 mpegts 分片损坏（解码器报 missing picture）。
 		args := append(append([]string{}, common...), append([]string{"-c:v", "copy", "-bsf:v", "h264_mp4toannexb"}, out...)...)
-		if err := runFFmpegFor(ctx, leftQueue, args...); err == nil {
+		if err := runFFmpegFor(ctx, leftQueue, dir, args...); err == nil {
 			logger.Info("TRANSCODE", fmt.Sprintf("%s 视频轨: 直接封装拷贝(copy)完成，耗时 %dms，未使用核显", songTag, time.Since(t0).Milliseconds()))
 			return nil
 		} else if isAbortErr(err) {
@@ -550,7 +701,7 @@ func (h *HLS) buildVideoRendition(ctx context.Context, leftQueue *atomic.Bool, s
 			"-b:v", "4000k", "-maxrate", "6000k", "-bufsize", "9000k",
 		}
 		args = append(args, out...)
-		err := runFFmpegFor(ctx, leftQueue, args...)
+		err := runFFmpegFor(ctx, leftQueue, dir, args...)
 		if err == nil {
 			logger.Info("TRANSCODE", fmt.Sprintf("%s 视频轨: 核显调用成功(Tier1 硬解+硬编 h264_vaapi)，耗时 %dms", songTag, time.Since(t1).Milliseconds()))
 			return nil
@@ -569,7 +720,7 @@ func (h *HLS) buildVideoRendition(ctx context.Context, leftQueue *atomic.Bool, s
 			"-b:v", "4000k", "-maxrate", "6000k", "-bufsize", "9000k",
 		}...)
 		args = append(args, out...)
-		err = runFFmpegFor(ctx, leftQueue, args...)
+		err = runFFmpegFor(ctx, leftQueue, dir, args...)
 		if err == nil {
 			logger.Info("TRANSCODE", fmt.Sprintf("%s 视频轨: 核显调用成功(Tier2 软解+硬编 h264_vaapi)，耗时 %dms", songTag, time.Since(t2).Milliseconds()))
 			return nil
@@ -590,7 +741,7 @@ func (h *HLS) buildVideoRendition(ctx context.Context, leftQueue *atomic.Bool, s
 			"-pix_fmt", "yuv420p",
 		}...)
 		args = append(args, out...)
-		err := runFFmpegFor(ctx, leftQueue, args...)
+		err := runFFmpegFor(ctx, leftQueue, dir, args...)
 		if err == nil {
 			logger.Info("TRANSCODE", fmt.Sprintf("%s 视频轨: NVIDIA NVENC 硬编(h264_nvenc)成功，耗时 %dms", songTag, time.Since(tN).Milliseconds()))
 			return nil
@@ -616,7 +767,7 @@ func (h *HLS) buildVideoRendition(ctx context.Context, leftQueue *atomic.Bool, s
 	)
 	args := append(append([]string{}, common...), x264...)
 	args = append(args, out...)
-	if err := runFFmpegFor(ctx, leftQueue, args...); err != nil {
+	if err := runFFmpegFor(ctx, leftQueue, dir, args...); err != nil {
 		return err
 	}
 	logger.Info("TRANSCODE", fmt.Sprintf("%s 视频轨: 软件编码(Tier3 libx264)完成，耗时 %dms，未使用核显", songTag, time.Since(t3).Milliseconds()))
@@ -639,7 +790,7 @@ func (h *HLS) buildAudioRendition(ctx context.Context, leftQueue *atomic.Bool, s
 
 	if safeAudioCodecs[codec] {
 		args := append(append([]string{}, common...), append([]string{"-c:a", "copy"}, out...)...)
-		if err := runFFmpegFor(ctx, leftQueue, args...); err == nil {
+		if err := runFFmpegFor(ctx, leftQueue, dir, args...); err == nil {
 			logger.Info("TRANSCODE", fmt.Sprintf("%s 音轨%d(%s): 直接封装拷贝(copy)完成，耗时 %dms", songTag, track, trackName, time.Since(t0).Milliseconds()))
 			return nil
 		} else if isAbortErr(err) {
@@ -653,7 +804,7 @@ func (h *HLS) buildAudioRendition(ctx context.Context, leftQueue *atomic.Bool, s
 	// aac_coder fast：native aac 编码默认 twoloop 很慢（弱主机上 3 分钟歌曲要 90s），
 	// fast 约快一倍，听感差异在 KTV 场景可忽略。
 	args := append(append([]string{}, common...), append([]string{"-c:a", "aac", "-b:a", "192k", "-aac_coder", "fast"}, out...)...)
-	if err := runFFmpegFor(ctx, leftQueue, args...); err != nil {
+	if err := runFFmpegFor(ctx, leftQueue, dir, args...); err != nil {
 		return err
 	}
 	logger.Info("TRANSCODE", fmt.Sprintf("%s 音轨%d(%s): 软件编码(aac)完成，耗时 %dms", songTag, track, trackName, time.Since(t1).Milliseconds()))
@@ -900,6 +1051,11 @@ func (h *HLS) ensure(song *db.Song, kind TaskKind) (string, error) {
 	songTag := fmt.Sprintf(`[歌曲 id=%d "%s"]`, id, titleOrFilename(song))
 
 	if h.isFresh(id, song.Filepath) {
+		// S6 缓存命中续期：刷新 .complete 的 mtime，让 MaxAgeDays 清理按
+		// 「最近一次播放时间」而非「首次转码时间」计算，常播的歌永不清理。
+		marker := h.completeMarkerPath(id)
+		now := time.Now()
+		_ = os.Chtimes(marker, now, now)
 		logger.Info("TRANSCODE", fmt.Sprintf("%s 命中已转码缓存，直接复用，不重新转码", songTag))
 		return h.MasterPath(id), nil
 	}
@@ -933,10 +1089,12 @@ func (h *HLS) ensure(song *db.Song, kind TaskKind) (string, error) {
 
 	go func() {
 		defer h.unmarkBuilding(id)
-		if TranscodeSem != nil {
-			TranscodeSem <- struct{}{} // 排队等待转码槽位（多房间同时切歌时限制并发）
-			defer func() { <-TranscodeSem }()
-			logger.Info("TRANSCODE", fmt.Sprintf("%s 进入转码队列，当前并行任务数 %d/%d", songTag, len(TranscodeSem), cap(TranscodeSem)))
+		if h.sem != nil {
+			high := kind == TaskQueue // S7：当前播放/预热任务优先于手动缓存
+			h.sem.acquire(high)
+			defer h.sem.release()
+			logger.Info("TRANSCODE", fmt.Sprintf("%s 获得转码槽位（%s）", songTag,
+				map[bool]string{true: "高优先级", false: "低优先级"}[high]))
 		}
 		if err := h.buildHLS(song, dir, kind); err != nil {
 			h.setBuildError(id, err)
@@ -1007,6 +1165,19 @@ func (h *HLS) CleanupExpired(getValidSongIds func() []int64) CleanupResult {
 		}
 	}
 
+	// S6：正在播放/等待播放的歌曲缓存不清理（即使已超过 MaxAgeDays），
+	// 避免清理刚把正在唱的歌缓存删掉导致播放中断。
+	activeIds := make(map[int64]bool)
+	if rows, err := db.DB.Query("SELECT DISTINCT song_id FROM queue WHERE status IN ('playing','waiting')"); err == nil {
+		for rows.Next() {
+			var id int64
+			if rows.Scan(&id) == nil {
+				activeIds[id] = true
+			}
+		}
+		rows.Close()
+	}
+
 	maxAge := time.Duration(h.MaxAgeDays) * 24 * time.Hour
 	now := time.Now()
 	scanned, removed := 0, 0
@@ -1018,6 +1189,9 @@ func (h *HLS) CleanupExpired(getValidSongIds func() []int64) CleanupResult {
 		id, _ := strconv.ParseInt(entry.Name(), 10, 64)
 		if _, building := h.buildingKind(id); building {
 			continue
+		}
+		if activeIds[id] {
+			continue // S6：播放/等待中的歌曲缓存不清理
 		}
 		scanned++
 

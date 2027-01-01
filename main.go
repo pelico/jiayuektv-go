@@ -49,6 +49,11 @@ var (
 	safeFileRe = regexp.MustCompile(`^[\w.-]+$`)
 	digitsRe   = regexp.MustCompile(`^\d+$`)
 
+	// 直连流限流（S7）：直连重封装/续播转码是用户正在看的流，不能占用
+	// HLS 转码槽位（否则长期直连会把后台转码饿死），也不能被后台转码挤占，
+	// 用独立的 directSem 限制最多 2 路并发。
+	directSem = make(chan struct{}, 2)
+
 	// voiceMu / voiceLastSwitch：音轨切换防回环去重状态（见 handleVoiceSwitch 注释）。
 	voiceMu         sync.Mutex
 	voiceLastSwitch = map[string]time.Time{}
@@ -114,7 +119,9 @@ func main() {
 	// 启动扫描挪到监听之后异步触发：端口立刻开始监听，曲库随扫描推进逐步变长，
 	// 用户不需要等整轮扫描跑完才看到歌曲。
 	go func() {
+		scanMu.Lock() // S8：与手动扫描互斥，防止启动扫描与用户触发的扫描并发跑
 		result := sc.ScanLibrary()
+		scanMu.Unlock()
 		if result.Error != "" {
 			logger.Error("SCAN", "初始扫描失败: "+result.Error)
 		} else {
@@ -1969,10 +1976,10 @@ func streamSingleTrack(w http.ResponseWriter, r *http.Request, filepath string, 
 		"pipe:1",
 	)
 	cmd := exec.Command(binpath.Resolve("ffmpeg"), args...)
-	// 直连转码共用全局并发信号量（1.0.4）：限制多客户端同时直连多音轨/strm 时的 ffmpeg 进程数。
-	if hls.TranscodeSem != nil {
-		hls.TranscodeSem <- struct{}{}
-		defer func() { <-hls.TranscodeSem }()
+	// 直连流用独立限流（S7）：不再占用 HLS 转码槽位，避免长期直连阻塞后台转码。
+	if directSem != nil {
+		directSem <- struct{}{}
+		defer func() { <-directSem }()
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

@@ -46,7 +46,6 @@ func setupHLSTest(t *testing.T) (*HLS, *db.Song, string) {
 	oldInterval := queueCheckInterval
 	queueCheckInterval = 100 * time.Millisecond
 	t.Cleanup(func() { queueCheckInterval = oldInterval })
-	TranscodeSem = nil
 
 	if err := db.Init(t.TempDir()); err != nil {
 		t.Fatal(err)
@@ -127,5 +126,84 @@ func TestQueueCancelStopsWholeTask(t *testing.T) {
 	}
 	if _, ok := h.buildingKind(song.ID); ok {
 		t.Fatal("取消后 building 标记未释放")
+	}
+}
+
+// TestPrioSemQueueTaskPreemptsManual 验证 S7：槽位满时，高优先级（队列任务）
+// 先于低优先级（手动缓存）获得释放的槽位。
+func TestPrioSemQueueTaskPreemptsManual(t *testing.T) {
+	p := newPrioSem(1)
+	releaseHigh := make(chan struct{})
+	highGot := make(chan struct{})
+
+	p.acquire(false) // 手动缓存先占满唯一槽位
+
+	go func() {
+		<-releaseHigh
+		p.release()
+	}()
+	// 先来两个低优先级等待者，再一个高优先级等待者
+	for i := 0; i < 2; i++ {
+		go func() { p.acquire(false); p.release() }()
+	}
+	go func() {
+		p.acquire(true)
+		close(highGot)
+		p.release()
+	}()
+
+	// 给低优先级一点时间进入等待队列，然后释放槽位
+	time.Sleep(80 * time.Millisecond)
+	close(releaseHigh)
+
+	select {
+	case <-highGot:
+	case <-time.After(2 * time.Second):
+		t.Fatal("高优先级任务未优先获得槽位")
+	}
+}
+
+// TestPrioSemBlocksWhenFull 验证容量限制：槽位满时新任务阻塞，释放后继续。
+func TestPrioSemBlocksWhenFull(t *testing.T) {
+	p := newPrioSem(2)
+	p.acquire(true)
+	p.acquire(false)
+	done := make(chan struct{})
+	go func() {
+		p.acquire(true)
+		close(done)
+		p.release()
+	}()
+	select {
+	case <-done:
+		t.Fatal("容量满时任务不应获得槽位")
+	case <-time.After(150 * time.Millisecond):
+	}
+	p.release()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("释放后任务未获得槽位")
+	}
+}
+
+// TestSnapDirChangeDetection 验证 S5 卡死检测的快照对比：文件新增/内容变化
+// 能被发现，目录无变化时 sameSnap 为 true。
+func TestSnapDirChangeDetection(t *testing.T) {
+	dir := t.TempDir()
+	s1 := snapDir(dir)
+	if !sameSnap(s1, snapDir(dir)) {
+		t.Fatal("空目录快照应一致")
+	}
+	_ = os.WriteFile(filepath.Join(dir, "seg1.ts"), []byte("aa"), 0o644)
+	s2 := snapDir(dir)
+	if sameSnap(s1, s2) {
+		t.Fatal("新增文件应被检测为变化")
+	}
+	time.Sleep(5 * time.Millisecond)
+	_ = os.WriteFile(filepath.Join(dir, "seg1.ts"), []byte("bbbb"), 0o644)
+	s3 := snapDir(dir)
+	if sameSnap(s2, s3) {
+		t.Fatal("文件内容变化应被检测为变化")
 	}
 }
