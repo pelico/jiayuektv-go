@@ -115,13 +115,13 @@ const (
 
 // buildTask 单个后台转码任务的运行状态（字段除原子标记外均在 buildingMu 下读写）。
 type buildTask struct {
-	kind         TaskKind           // 当前有效任务类型/信号量优先级（ensure 复用时只升不降）
-	manualKeep   bool               // 曾被手动缓存请求复用：即使后来被更高优先级复用，也不因不在队列被取消
-	waiter       *semWaiter         // 当前这次信号量排队的票据（用于优先级提升）
-	cancel       context.CancelFunc // 当前这次转码尝试的取消函数（用于抢占正在运行的 ffmpeg）
-	holdingSlot  bool               // 当前是否持有转码槽位
-	preempted    atomic.Bool        // 本次取消是否由「更高优先级抢占」触发（不记为构建失败）
-	stopped      atomic.Bool        // 外部主动删除/移除（Remove 等），不再自动重排
+	kind        TaskKind           // 当前有效任务类型/信号量优先级（ensure 复用时只升不降）
+	manualKeep  bool               // 曾被手动缓存请求复用：即使后来被更高优先级复用，也不因不在队列被取消
+	waiter      *semWaiter         // 当前这次信号量排队的票据（用于优先级提升）
+	cancel      context.CancelFunc // 当前这次转码尝试的取消函数（用于抢占正在运行的 ffmpeg）
+	holdingSlot bool               // 当前是否持有转码槽位
+	preempted   atomic.Bool        // 本次取消是否由「更高优先级抢占」触发（不记为构建失败）
+	stopped     atomic.Bool        // 外部主动删除/移除（Remove 等），不再自动重排
 }
 
 // 任务取消/超时哨兵错误：命中后构建流程立即结束，不再尝试下一档编码。
