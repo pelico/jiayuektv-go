@@ -1,7 +1,9 @@
 package com.chuanwen.jiayuektv;
 
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.media.MediaPlayer;
@@ -11,6 +13,7 @@ import android.os.Looper;
 import android.text.Spannable;
 import android.text.SpannableStringBuilder;
 import android.text.style.ForegroundColorSpan;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -75,6 +78,9 @@ public class MainActivity extends AppCompatActivity {
     private static final int RANDOM_IDLE_DEFAULT_MIN = 30;
     private static final String KEY_CFG_VER = "cfg_ver";       // 设置结构版本（升级迁移用）
     private static final int CFG_VER_CURRENT = 4;              // v4：统一 HLS + Media3(ExoPlayer)，废弃 VLC 直连
+    // A2 界面大小：虚拟屏幕高度（dp）。标准 540dp（本机 1080p → densityDpi=320），特大 480dp，小 600dp。
+    private static final String KEY_UI_BLOCK_DP = "ui_block_dp";
+    private static final int UI_BLOCK_DP_DEFAULT = 540;
     private static final String TAG = "JYKTV";             // 诊断日志 tag（临时定位用）
     private static final long POLL_INTERVAL = 2000;   // 状态轮询
     private static final long HIDE_DELAY = 5000;      // 控制层自动隐藏
@@ -248,6 +254,29 @@ public class MainActivity extends AppCompatActivity {
         }
     };
 
+    /**
+     * A2：按「屏幕高度 px * 160 / 基准 dp」重设 densityDpi（1080p + 标准 540dp → 320dpi），
+     * 让电视上所有 dp/sp 尺寸整体放大，沙发上看清、遥控器焦点更好按。
+     * 基准 dp 由设置项「界面大小」决定（标准 540 / 大 510 / 特大 480 / 小 600）。
+     */
+    @Override
+    protected void attachBaseContext(Context newBase) {
+        int blockDp = UI_BLOCK_DP_DEFAULT;
+        try {
+            blockDp = newBase.getSharedPreferences(PREFS, MODE_PRIVATE).getInt(KEY_UI_BLOCK_DP, UI_BLOCK_DP_DEFAULT);
+        } catch (Exception ignored) {
+        }
+        if (blockDp < 400 || blockDp > 720) blockDp = UI_BLOCK_DP_DEFAULT;
+        Configuration cfg = new Configuration();
+        cfg.setTo(newBase.getResources().getConfiguration());
+        DisplayMetrics dm = newBase.getResources().getDisplayMetrics();
+        int heightPx = Math.min(dm.widthPixels, dm.heightPixels);
+        if (heightPx > 0) {
+            cfg.densityDpi = Math.round(heightPx * 160f / blockDp);
+        }
+        super.attachBaseContext(newBase.createConfigurationContext(cfg));
+    }
+
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -395,7 +424,7 @@ public class MainActivity extends AppCompatActivity {
             touch();
         });
         btnNext.setOnClickListener(v -> {
-            postNext();
+            confirmNextSong();
             touch();
         });
         btnVolDown.setOnClickListener(v -> {
@@ -1007,8 +1036,11 @@ public class MainActivity extends AppCompatActivity {
 
     // ---------- 点歌面板（KtvPicker）回调 ----------
 
-    /** 点歌面板：切歌（直接走服务端下一首）。 */
+    /** 点歌面板：切歌（本地按钮，二次确认后走服务端下一首）。 */
     void pickerNext() { postNext(); }
+
+    /** 点歌面板：切歌按钮带二次确认（A4）。 */
+    void pickerNextConfirm() { confirmNextSong(); }
 
     /** 点歌面板：重唱（回到开头继续播放）。 */
     void pickerRepeat() { repeatLocal(); }
@@ -1203,10 +1235,38 @@ public class MainActivity extends AppCompatActivity {
                 case KeyEvent.KEYCODE_MENU:
                     showSettingsDialog();
                     return true;
+                case KeyEvent.KEYCODE_DPAD_CENTER:
+                case KeyEvent.KEYCODE_ENTER:
+                case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                    // A4：界面隐藏（无焦点控件）时，确认键唤出点歌面板
+                    if (picker != null && picker.isUiHidden()) {
+                        picker.openSingPanel();
+                        return true;
+                    }
+                    break;
+                case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+                case KeyEvent.KEYCODE_MEDIA_PLAY:
+                case KeyEvent.KEYCODE_MEDIA_PAUSE:
+                    togglePlayLocal();
+                    return true;
+                case KeyEvent.KEYCODE_MEDIA_NEXT:
+                    // A4：切歌需二次确认
+                    confirmNextSong();
+                    return true;
+                case KeyEvent.KEYCODE_CHANNEL_UP:
+                case KeyEvent.KEYCODE_PAGE_UP:
+                    if (picker != null && picker.pageByChannel(true)) return true;
+                    break;
+                case KeyEvent.KEYCODE_CHANNEL_DOWN:
+                case KeyEvent.KEYCODE_PAGE_DOWN:
+                    if (picker != null && picker.pageByChannel(false)) return true;
+                    break;
                 case KeyEvent.KEYCODE_DPAD_UP:
                 case KeyEvent.KEYCODE_DPAD_DOWN:
                 case KeyEvent.KEYCODE_DPAD_LEFT:
                 case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    // A3：点歌面板焦点在歌单/分页条时，左右键翻页
+                    if (picker != null && picker.handlePageKey(event.getKeyCode())) return true;
                     // 点歌面板接管遥控方向键（自动隐藏时唤回；唤回 dock；空间焦点导航）
                     if (picker != null && picker.handleDpadKey(event.getKeyCode())) return true;
                     break;
@@ -1224,6 +1284,19 @@ public class MainActivity extends AppCompatActivity {
                 .setMessage("确定退出悠悠K歌吗？")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("退出", (d, w) -> finish())
+                .show();
+    }
+
+    /** A4：本地切歌（遥控器/面板按钮）二次确认，防误触跳歌；自动切歌仍直接 postNext。 */
+    private void confirmNextSong() {
+        new AlertDialog.Builder(this, R.style.Theme_Jiayuektv_Dialog)
+                .setTitle("切歌")
+                .setMessage("确定切到下一首吗？")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("切歌", (d, w) -> {
+                    if (picker != null) picker.toast("已切歌 → 下一首");
+                    postNext();
+                })
                 .show();
     }
 
@@ -1330,6 +1403,7 @@ public class MainActivity extends AppCompatActivity {
     private void showSettingsDialog() {
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         String cur = sp.getString(KEY_SERVER, "");
+        final int oldUiBlockDp = sp.getInt(KEY_UI_BLOCK_DP, UI_BLOCK_DP_DEFAULT);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -1525,12 +1599,35 @@ public class MainActivity extends AppCompatActivity {
         rgIdle.setOnCheckedChangeListener(paint);
         paint.onCheckedChanged(rgIdle, rgIdle.getCheckedRadioButtonId());
 
+        // 界面大小（A2）：标准 540dp / 大 510dp / 特大 480dp / 小 600dp
+        TextView tUi = new TextView(this);
+        tUi.setText("界面大小");
+        tUi.setTextColor(Color.WHITE);
+        tUi.setPadding(0, dp(10), 0, 0);
+        root.addView(tUi);
+        RadioGroup rgUi = new RadioGroup(this);
+        rgUi.setOrientation(RadioGroup.HORIZONTAL);
+        final int[] uiOptions = {540, 510, 480, 600};
+        final String[] uiLabels = {"标准", "大", "特大", "小"};
+        final RadioButton[] uiRbs = new RadioButton[uiOptions.length];
+        for (int i = 0; i < uiOptions.length; i++) {
+            uiRbs[i] = newOption(rgUi, uiLabels[i]);
+        }
+        root.addView(rgUi);
+        int uiIdx = 0;
+        for (int i = 0; i < uiOptions.length; i++) {
+            if (uiOptions[i] == oldUiBlockDp) uiIdx = i;
+        }
+        uiRbs[uiIdx].setChecked(true);
+        rgUi.setOnCheckedChangeListener(paint);
+        paint.onCheckedChanged(rgUi, rgUi.getCheckedRadioButtonId());
+
         // 单选焦点反馈：遥控光标移动时白色高亮框跟随（TV 遥控操作，光标可见）
         android.view.View.OnFocusChangeListener focusPaint = (v, has) -> {
             RadioButton r = (RadioButton) v;
             paint.onCheckedChanged((android.widget.RadioGroup) r.getParent(), r.getId());
         };
-        for (android.widget.RadioGroup g : new android.widget.RadioGroup[]{rg, rgIdle}) {
+        for (android.widget.RadioGroup g : new android.widget.RadioGroup[]{rg, rgIdle, rgUi}) {
             for (int i = 0; i < g.getChildCount(); i++) {
                 g.getChildAt(i).setFocusable(true);
                 g.getChildAt(i).setOnFocusChangeListener(focusPaint);
@@ -1589,11 +1686,16 @@ public class MainActivity extends AppCompatActivity {
                     for (int i = 0; i < idleRbs.length; i++) {
                         if (idleRbs[i].isChecked()) idleVal = idleOptions[i];
                     }
+                    int newUiBlockDp = oldUiBlockDp;
+                    for (int i = 0; i < uiRbs.length; i++) {
+                        if (uiRbs[i].isChecked()) newUiBlockDp = uiOptions[i];
+                    }
                     sp.edit()
                             .putString(KEY_VOICE_DEFAULT, vd)
                             .putString(KEY_PLAY_MODE, "hls")
                             .putBoolean(KEY_FILL_SCREEN, swFill.isChecked())
                             .putInt(KEY_RANDOM_IDLE_MIN, idleVal)
+                            .putInt(KEY_UI_BLOCK_DP, newUiBlockDp)
                             .putInt(KEY_CFG_VER, CFG_VER_CURRENT)
                             .apply();
                     applyFillScreen(); // 立即应用画面缩放
@@ -1605,6 +1707,11 @@ public class MainActivity extends AppCompatActivity {
                         if (picker != null) picker.setServerReady(true);
                         restartPlayback();
                         Toast.makeText(this, "已保存，连接 " + url, Toast.LENGTH_SHORT).show();
+                    }
+                    if (newUiBlockDp != oldUiBlockDp) {
+                        // 界面缩放需重建 Activity 生效（重新走 attachBaseContext）
+                        Toast.makeText(this, "界面大小已保存，正在应用…", Toast.LENGTH_SHORT).show();
+                        recreate();
                     }
                 })
                 .setCancelable(true)
@@ -1687,6 +1794,8 @@ public class MainActivity extends AppCompatActivity {
         int idLastV = View.generateViewId(); rbLast.setId(idLastV);
         int[] idleIds = new int[4];
         for (int i = 0; i < 4; i++) { idleIds[i] = View.generateViewId(); idleRbs[i].setId(idleIds[i]); }
+        int[] uiIds = new int[4];
+        for (int i = 0; i < 4; i++) { uiIds[i] = View.generateViewId(); uiRbs[i].setId(uiIds[i]); }
         Button bCancelV = dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE);
         Button bSaveV = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
         int idCancelV = View.generateViewId(); bCancelV.setId(idCancelV);
@@ -1700,7 +1809,8 @@ public class MainActivity extends AppCompatActivity {
         rbAcc.setNextFocusDownId(idleIds[0]);
         rbOrig.setNextFocusDownId(idleIds[0]);
         rbLast.setNextFocusDownId(idleIds[0]);
-        for (int i = 0; i < 4; i++) idleRbs[i].setNextFocusDownId(idCancelV);
+        for (int i = 0; i < 4; i++) idleRbs[i].setNextFocusDownId(uiIds[0]);
+        for (int i = 0; i < 4; i++) uiRbs[i].setNextFocusDownId(idCancelV);
         // 弹窗底部按钮按"下"直接循环回顶部地址框（取消→保存是同行右移，会让用户误以为“下=右”）
         bCancelV.setNextFocusDownId(idAddr);
         bSaveV.setNextFocusDownId(idAddr);
@@ -1714,8 +1824,9 @@ public class MainActivity extends AppCompatActivity {
         rbOrig.setNextFocusUpId(idFillV);
         rbLast.setNextFocusUpId(idFillV);
         for (int i = 0; i < 4; i++) idleRbs[i].setNextFocusUpId(idAccV);
-        bCancelV.setNextFocusUpId(idleIds[3]);
-        bSaveV.setNextFocusUpId(idleIds[3]);
+        for (int i = 0; i < 4; i++) uiRbs[i].setNextFocusUpId(idAccV);
+        bCancelV.setNextFocusUpId(uiIds[3]);
+        bSaveV.setNextFocusUpId(uiIds[3]);
 
         // 左/右：行内横向（组内相邻）
         etPort.setNextFocusRightId(idScanV);
@@ -1727,6 +1838,10 @@ public class MainActivity extends AppCompatActivity {
         for (int i = 0; i < 4; i++) {
             if (i < 3) idleRbs[i].setNextFocusRightId(idleIds[i + 1]);
             if (i > 0) idleRbs[i].setNextFocusLeftId(idleIds[i - 1]);
+        }
+        for (int i = 0; i < 4; i++) {
+            if (i < 3) uiRbs[i].setNextFocusRightId(uiIds[i + 1]);
+            if (i > 0) uiRbs[i].setNextFocusLeftId(uiIds[i - 1]);
         }
         bCancelV.setNextFocusRightId(idSaveV);
         bSaveV.setNextFocusLeftId(idCancelV);
@@ -1760,7 +1875,7 @@ public class MainActivity extends AppCompatActivity {
             t.requestFocus();
             return true;
         };
-        for (android.widget.RadioGroup g : new android.widget.RadioGroup[]{rg, rgIdle}) {
+        for (android.widget.RadioGroup g : new android.widget.RadioGroup[]{rg, rgIdle, rgUi}) {
             for (int i = 0; i < g.getChildCount(); i++) g.getChildAt(i).setOnKeyListener(dirNav);
         }
         rowFill.setOnKeyListener(dirNav);
