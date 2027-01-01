@@ -213,9 +213,11 @@ public class VoiceMic {
                     // 刚松开话筒：发一个空负载 FLAG_STOP 让电视端立即清空余量（控制包 12 字节）
                     wasStreaming = false;
                     seqCounter++;
-                    byte[] stop = VoiceProtocol.makePacket(micSessionId, VoiceProtocol.FLAG_STOP, seqCounter, null, 0);
-                    DatagramPacket dp = new DatagramPacket(stop, stop.length, dst, dst.getPort());
-                    udp.send(dp);
+                    if (dst != null && dst.getAddress() != null) {
+                        byte[] stop = VoiceProtocol.makePacket(micSessionId, VoiceProtocol.FLAG_STOP, seqCounter, null, 0);
+                        DatagramPacket dp = new DatagramPacket(stop, stop.length, dst.getAddress(), dst.getPort());
+                        udp.send(dp);
+                    }
                 }
 
                 // 2) 本地录音写盘
