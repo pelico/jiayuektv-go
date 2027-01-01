@@ -1601,6 +1601,9 @@ func handlePlayerState(w http.ResponseWriter, r *http.Request) {
 func handlePreload(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		SongID int64 `json:"song_id"`
+		// Manual=true 表示用户在界面上手动点「缓存」（S4）：任务不因不在队列被取消。
+		// 旧客户端不传时按下一首预热处理（队列任务）。
+		Manual bool `json:"manual"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	if body.SongID <= 0 {
@@ -1616,13 +1619,26 @@ func handlePreload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "歌曲文件不存在"})
 		return
 	}
-	if _, err := h.Ensure(song); err != nil {
+	// 已完整缓存：直接返回 cached，界面可区分「已开始」与「已完成」。
+	if h.IsCached(song) {
+		writeOK(w, map[string]any{"ok": true, "song_id": song.ID, "status": "cached"})
+		return
+	}
+	ensure := h.Ensure
+	if body.Manual {
+		ensure = h.EnsureManual
+	}
+	if _, err := ensure(song); err != nil {
 		logger.Error("PRELOAD", fmt.Sprintf("预热转码失败: id=%d \"%s\": %s", song.ID, song.Filename, err.Error()))
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "预热失败"})
 		return
 	}
-	logger.Info("PRELOAD", fmt.Sprintf("已点队列后台预热转码已触发(id=%d \"%s\")", song.ID, titleOrFilename(song)))
-	writeOK(w, map[string]any{"ok": true, "song_id": song.ID})
+	kind := "队列预热"
+	if body.Manual {
+		kind = "手动缓存"
+	}
+	logger.Info("PRELOAD", fmt.Sprintf("%s转码已触发(id=%d \"%s\")", kind, song.ID, titleOrFilename(song)))
+	writeOK(w, map[string]any{"ok": true, "song_id": song.ID, "status": "started"})
 }
 
 // ---------- TV 滚动欢迎语 ----------

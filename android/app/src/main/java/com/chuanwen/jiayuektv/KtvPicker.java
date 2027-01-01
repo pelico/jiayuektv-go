@@ -1350,8 +1350,8 @@ public class KtvPicker {
             card.addView(fav, llp(dp(34), dp(34)));
 
             // 缓存：缓存 → 缓存中… → 已存
-            final boolean saved = cachedMap.containsKey(s.id);
-            final boolean busy = saving.contains(s.id);
+            final boolean saved = "done".equals(cachedMap.get(s.id));
+            final boolean busy = saving.contains(s.id) || "building".equals(cachedMap.get(s.id));
             Button sv;
             if (saved) sv = smallBtn("已存", R.drawable.sel_pbtn_on, C_CYAN, dp(54), dp(34));
             else if (busy) sv = smallBtn("缓存中…", R.drawable.sel_pbtn, C_CYAN, dp(54), dp(34));
@@ -1473,21 +1473,30 @@ public class KtvPicker {
         songAdapter.notifyDataSetChanged();
         exec.execute(() -> {
             boolean ok = false;
+            boolean cached = false;
             try {
                 JSONObject b = new JSONObject();
                 b.put("song_id", songId);
+                b.put("manual", true); // S4：手动缓存任务不因不在队列被服务端取消
                 Api.HttpResult r = Api.post("/api/preload", b);
                 ok = r.code == 200;
+                if (ok) {
+                    try {
+                        JSONObject j = new JSONObject(r.body);
+                        cached = "cached".equals(j.optString("status", ""));
+                    } catch (Exception ignored) {
+                    }
+                }
             } catch (Exception ignored) {
             }
-            final boolean fok = ok;
+            final boolean fok = ok, fcached = cached;
             ui.post(() -> {
                 saving.remove(songId);
                 if (fok) {
-                    cachedMap.put(songId, "1");
+                    cachedMap.put(songId, fcached ? "done" : "building");
                     String title = "";
                     for (Song s : allSongs) if (s.id == songId) { title = s.title; break; }
-                    toast("《" + title + "》已缓存到服务端");
+                    toast(fcached ? "《" + title + "》已在服务端缓存完成" : "《" + title + "》已开始后台缓存");
                 } else {
                     toast("缓存失败（歌曲文件缺失或服务端不支持）");
                 }

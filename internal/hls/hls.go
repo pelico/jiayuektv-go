@@ -12,6 +12,7 @@ package hls
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ktvhome/internal/binpath"
@@ -89,10 +91,29 @@ type HLS struct {
 	nvencState *bool // nil=尚未探测，true/false=已探测结果
 
 	buildingMu sync.Mutex
-	building   map[int64]struct{}
+	building   map[int64]TaskKind
 
 	errMu       sync.Mutex
 	buildErrors map[int64]error
+}
+
+// TaskKind 区分转码任务类型（S4）：队列任务随离队取消，手动缓存任务不取消。
+type TaskKind int
+
+const (
+	TaskQueue  TaskKind = iota // 播放/下一首预热：歌曲离开 playing/waiting 队列即取消
+	TaskManual                 // 手动缓存：在后台跑完并写入 .complete，不因不在队列被取消
+)
+
+// 任务取消/超时哨兵错误：命中后构建流程立即结束，不再尝试下一档编码。
+var (
+	errTranscodeCanceled = errors.New("转码已取消（歌曲已不在播放/等待队列）")
+	errTranscodeTimeout  = errors.New("ffmpeg 超时被终止")
+)
+
+// isAbortErr 判断错误是否属于取消/超时（不应再做 VAAPI/NVENC/libx264 等降级重试）。
+func isAbortErr(err error) bool {
+	return errors.Is(err, errTranscodeCanceled) || errors.Is(err, errTranscodeTimeout)
 }
 
 // vaapiDeviceCandidates 是 VAAPI 渲染节点的候选路径：
@@ -129,7 +150,7 @@ func NewWithOptions(dir, vaapiDevice string, maxAgeDays int, nvenc string, trans
 		MaxAgeDays:  maxAgeDays,
 		NVENC:       nvenc,
 		Opts:        opts,
-		building:    make(map[int64]struct{}),
+		building:    make(map[int64]TaskKind),
 		buildErrors: make(map[int64]error),
 	}
 }
@@ -224,6 +245,9 @@ func probeFirstKeyframeTime(filepath string) float64 {
 // 强制 kill 释放 building 标记（此前死任务会永久占用，导致后续请求全部"复用死任务"不播放）。
 const runFFmpegTimeout = 5 * time.Minute
 
+// queueCheckInterval 队列任务检查歌曲是否仍在队列的间隔（测试可调小）。
+var queueCheckInterval = 5 * time.Second
+
 // runFFmpeg 执行 ffmpeg，出错时返回包含退出码与 stderr 尾部信息的 error。
 func runFFmpeg(args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), runFFmpegTimeout)
@@ -283,11 +307,11 @@ func withLibvaEnv() []string {
 	return env
 }
 
-// runFFmpegFor 执行 ffmpeg（同 runFFmpeg），并随歌曲队列状态支持取消：
-// 转码期间每 5s 检查一次歌曲是否仍在 playing/waiting 队列，不在（已被切走/播完/移除）
-// 则终止 ffmpeg 释放 CPU；songID<=0 时不做队列检查（探测等无队列关联场景）。
-func runFFmpegFor(songID int64, args ...string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), runFFmpegTimeout)
+// runFFmpegFor 执行 ffmpeg（同 runFFmpeg），随任务上下文支持取消：
+// 任务被取消（离队）或单条命令超时即终止 ffmpeg，并返回哨兵错误，
+// 调用方据此立即结束整个任务，不再降级重试其它编码档位。
+func runFFmpegFor(taskCtx context.Context, leftQueue *atomic.Bool, args ...string) error {
+	ctx, cancel := context.WithTimeout(taskCtx, runFFmpegTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binpath.Resolve("ffmpeg"), args...)
 	cmd.Env = withLibvaEnv()
@@ -298,34 +322,20 @@ func runFFmpegFor(songID int64, args ...string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	if songID > 0 {
-		stopCheck := make(chan struct{})
-		go func() {
-			t := time.NewTicker(5 * time.Second)
-			defer t.Stop()
-			for {
-				select {
-				case <-stopCheck:
-					return
-				case <-t.C:
-					if !isSongStillQueued(songID) {
-						logger.Info("TRANSCODE", fmt.Sprintf("[歌曲 id=%d] 已不在播放/等待队列，取消未完成转码并终止 ffmpeg", songID))
-						cancel()
-						return
-					}
-				}
-			}
-		}()
-		defer close(stopCheck)
-	}
 	b, _ := io.ReadAll(stderr)
 	if err := cmd.Wait(); err != nil {
 		tail := string(b)
 		if len(tail) > 4000 {
 			tail = tail[len(tail)-4000:]
 		}
-		if ctx.Err() != nil {
-			return fmt.Errorf("ffmpeg 终止（超时或歌曲已不在队列被取消）: %s", tail)
+		if leftQueue != nil && leftQueue.Load() {
+			return fmt.Errorf("%w: %s", errTranscodeCanceled, tail)
+		}
+		if taskCtx.Err() != nil {
+			return fmt.Errorf("%w: %s", errTranscodeCanceled, tail)
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("%w(%s): %s", errTranscodeTimeout, runFFmpegTimeout, tail)
 		}
 		return fmt.Errorf("ffmpeg exit %v: %s", err, tail)
 	}
@@ -499,7 +509,7 @@ func lastLine(s string) string {
 
 // ---------- 轨道构建 ----------
 
-func (h *HLS) buildVideoRendition(src, dir, songTag string, songID int64) error {
+func (h *HLS) buildVideoRendition(ctx context.Context, leftQueue *atomic.Bool, src, dir, songTag string) error {
 	common := []string{"-loglevel", "error", "-y", "-i", src, "-map", "0:v:0", "-an"}
 	out := hlsOutArgs(filepath.Join(dir, "video_%04d.ts"), filepath.Join(dir, "video.m3u8"))
 	codec := probeCodecName(src, "v:0")
@@ -515,9 +525,11 @@ func (h *HLS) buildVideoRendition(src, dir, songTag string, songID int64) error 
 		// 必须显式指定 h264_mp4toannexb：部分 mp4 的 codec_tag 不规范，ffmpeg 不会
 		// 自动插入该 bsf，直拷贝出的 mpegts 分片损坏（解码器报 missing picture）。
 		args := append(append([]string{}, common...), append([]string{"-c:v", "copy", "-bsf:v", "h264_mp4toannexb"}, out...)...)
-		if err := runFFmpegFor(songID, args...); err == nil {
+		if err := runFFmpegFor(ctx, leftQueue, args...); err == nil {
 			logger.Info("TRANSCODE", fmt.Sprintf("%s 视频轨: 直接封装拷贝(copy)完成，耗时 %dms，未使用核显", songTag, time.Since(t0).Milliseconds()))
 			return nil
+		} else if isAbortErr(err) {
+			return err
 		} else {
 			logger.Warn("TRANSCODE", fmt.Sprintf("%s 视频轨: h264 -c copy 仍失败，改为重新编码: %s", songTag, lastLine(err.Error())))
 		}
@@ -538,10 +550,13 @@ func (h *HLS) buildVideoRendition(src, dir, songTag string, songID int64) error 
 			"-b:v", "4000k", "-maxrate", "6000k", "-bufsize", "9000k",
 		}
 		args = append(args, out...)
-		err := runFFmpegFor(songID, args...)
+		err := runFFmpegFor(ctx, leftQueue, args...)
 		if err == nil {
 			logger.Info("TRANSCODE", fmt.Sprintf("%s 视频轨: 核显调用成功(Tier1 硬解+硬编 h264_vaapi)，耗时 %dms", songTag, time.Since(t1).Milliseconds()))
 			return nil
+		}
+		if isAbortErr(err) {
+			return err
 		}
 		logger.Warn("TRANSCODE", fmt.Sprintf("%s 视频轨: 核显硬解+硬编失败(Tier1)，尝试软解+硬编(Tier2): %s", songTag, lastLine(err.Error())))
 
@@ -554,10 +569,13 @@ func (h *HLS) buildVideoRendition(src, dir, songTag string, songID int64) error 
 			"-b:v", "4000k", "-maxrate", "6000k", "-bufsize", "9000k",
 		}...)
 		args = append(args, out...)
-		err = runFFmpegFor(songID, args...)
+		err = runFFmpegFor(ctx, leftQueue, args...)
 		if err == nil {
 			logger.Info("TRANSCODE", fmt.Sprintf("%s 视频轨: 核显调用成功(Tier2 软解+硬编 h264_vaapi)，耗时 %dms", songTag, time.Since(t2).Milliseconds()))
 			return nil
+		}
+		if isAbortErr(err) {
+			return err
 		}
 		logger.Warn("TRANSCODE", fmt.Sprintf("%s 视频轨: 核显调用失败(Tier2 软解+硬编)，尝试 NVENC/软件编码: %s", songTag, lastLine(err.Error())))
 	} else {
@@ -572,10 +590,13 @@ func (h *HLS) buildVideoRendition(src, dir, songTag string, songID int64) error 
 			"-pix_fmt", "yuv420p",
 		}...)
 		args = append(args, out...)
-		err := runFFmpegFor(songID, args...)
+		err := runFFmpegFor(ctx, leftQueue, args...)
 		if err == nil {
 			logger.Info("TRANSCODE", fmt.Sprintf("%s 视频轨: NVIDIA NVENC 硬编(h264_nvenc)成功，耗时 %dms", songTag, time.Since(tN).Milliseconds()))
 			return nil
+		}
+		if isAbortErr(err) {
+			return err
 		}
 		logger.Warn("TRANSCODE", fmt.Sprintf("%s 视频轨: NVENC 硬编失败，回退到纯软件编码(Tier3 libx264): %s", songTag, lastLine(err.Error())))
 	}
@@ -595,14 +616,14 @@ func (h *HLS) buildVideoRendition(src, dir, songTag string, songID int64) error 
 	)
 	args := append(append([]string{}, common...), x264...)
 	args = append(args, out...)
-	if err := runFFmpegFor(songID, args...); err != nil {
+	if err := runFFmpegFor(ctx, leftQueue, args...); err != nil {
 		return err
 	}
 	logger.Info("TRANSCODE", fmt.Sprintf("%s 视频轨: 软件编码(Tier3 libx264)完成，耗时 %dms，未使用核显", songTag, time.Since(t3).Milliseconds()))
 	return nil
 }
 
-func (h *HLS) buildAudioRendition(src, dir string, track int64, songTag string, songID int64) error {
+func (h *HLS) buildAudioRendition(ctx context.Context, leftQueue *atomic.Bool, src, dir string, track int64, songTag string) error {
 	common := []string{"-loglevel", "error", "-y", "-i", src, "-map", fmt.Sprintf("0:a:%d", track), "-vn"}
 	out := hlsOutArgs(filepath.Join(dir, fmt.Sprintf("audio%d_%%04d.ts", track)), filepath.Join(dir, fmt.Sprintf("audio%d.m3u8", track)))
 	codec := probeCodecName(src, fmt.Sprintf("a:%d", track))
@@ -618,9 +639,11 @@ func (h *HLS) buildAudioRendition(src, dir string, track int64, songTag string, 
 
 	if safeAudioCodecs[codec] {
 		args := append(append([]string{}, common...), append([]string{"-c:a", "copy"}, out...)...)
-		if err := runFFmpegFor(songID, args...); err == nil {
+		if err := runFFmpegFor(ctx, leftQueue, args...); err == nil {
 			logger.Info("TRANSCODE", fmt.Sprintf("%s 音轨%d(%s): 直接封装拷贝(copy)完成，耗时 %dms", songTag, track, trackName, time.Since(t0).Milliseconds()))
 			return nil
+		} else if isAbortErr(err) {
+			return err
 		} else {
 			logger.Warn("TRANSCODE", fmt.Sprintf("%s 音轨%d(%s): aac -c copy 仍失败，改为重新编码: %s", songTag, track, trackName, lastLine(err.Error())))
 		}
@@ -630,7 +653,7 @@ func (h *HLS) buildAudioRendition(src, dir string, track int64, songTag string, 
 	// aac_coder fast：native aac 编码默认 twoloop 很慢（弱主机上 3 分钟歌曲要 90s），
 	// fast 约快一倍，听感差异在 KTV 场景可忽略。
 	args := append(append([]string{}, common...), append([]string{"-c:a", "aac", "-b:a", "192k", "-aac_coder", "fast"}, out...)...)
-	if err := runFFmpegFor(songID, args...); err != nil {
+	if err := runFFmpegFor(ctx, leftQueue, args...); err != nil {
 		return err
 	}
 	logger.Info("TRANSCODE", fmt.Sprintf("%s 音轨%d(%s): 软件编码(aac)完成，耗时 %dms", songTag, track, trackName, time.Since(t1).Milliseconds()))
@@ -679,7 +702,9 @@ func trackCount(song *db.Song) int64 {
 
 // buildHLS 并发构建视频轨与全部音频轨，全部成功后才写 .complete 标记。
 // .strm 网盘占位文件在此统一解析为实际 URL/路径作为 ffmpeg 输入。
-func (h *HLS) buildHLS(song *db.Song, dir string) error {
+// kind=TaskManual（手动缓存）不检查队列；队列任务在歌曲离开 playing/waiting 时
+// 取消任务上下文，所有轨道 ffmpeg 立即终止且不再降级重试（S4）。
+func (h *HLS) buildHLS(song *db.Song, dir string, kind TaskKind) error {
 	tc := trackCount(song)
 	songTag := fmt.Sprintf(`[歌曲 id=%d "%s"]`, song.ID, titleOrFilename(song))
 	src := scanner.ResolveInputPath(song.Filepath)
@@ -688,18 +713,45 @@ func (h *HLS) buildHLS(song *db.Song, dir string) error {
 	}
 	t0 := time.Now()
 
-	logger.Info("TRANSCODE", fmt.Sprintf("%s 开始转码，共 %d 条音轨%s%s", songTag, tc, map[bool]string{true: "（1=原唱, 2=伴唱）", false: ""}[tc >= 2], map[bool]string{true: "，串行模式", false: ""}[h.Opts.TranscodeSerial]))
+	logger.Info("TRANSCODE", fmt.Sprintf("%s 开始转码，共 %d 条音轨%s%s%s", songTag, tc, map[bool]string{true: "（1=原唱, 2=伴唱）", false: ""}[tc >= 2], map[bool]string{true: "，串行模式", false: ""}[h.Opts.TranscodeSerial], map[bool]string{true: "，手动缓存", false: ""}[kind == TaskManual]))
+
+	taskCtx, taskCancel := context.WithCancel(context.Background())
+	defer taskCancel()
+	var leftQueue atomic.Bool
+	if song.ID > 0 {
+		go func() {
+			t := time.NewTicker(queueCheckInterval)
+			defer t.Stop()
+			for {
+				select {
+				case <-taskCtx.Done():
+					return
+				case <-t.C:
+					// 运行中被升级为手动缓存任务：不再因离队取消。
+					if k, ok := h.buildingKind(song.ID); ok && k == TaskManual {
+						continue
+					}
+					if !isSongStillQueued(song.ID) {
+						logger.Info("TRANSCODE", fmt.Sprintf("[歌曲 id=%d] 已不在播放/等待队列，取消未完成转码并终止 ffmpeg", song.ID))
+						leftQueue.Store(true)
+						taskCancel()
+						return
+					}
+				}
+			}
+		}()
+	}
 
 	if h.Opts.TranscodeSerial {
 		// 串行模式：视频轨 → 各音频轨依次执行，单任务内同一时刻只有 1 个 ffmpeg 进程，
 		// 避免 armv7/低内存设备上多进程并发导致内存峰值翻倍触发 OOM。
-		if err := h.buildVideoRendition(src, dir, songTag, song.ID); err != nil {
-			logger.Error("TRANSCODE", fmt.Sprintf("%s 转码失败，总耗时 %dms，原因: %s", songTag, time.Since(t0).Milliseconds(), lastLine(err.Error())))
+		if err := h.buildVideoRendition(taskCtx, &leftQueue, src, dir, songTag); err != nil {
+			logBuildFailure(songTag, t0, err)
 			return err
 		}
 		for t := int64(0); t < tc; t++ {
-			if err := h.buildAudioRendition(src, dir, t, songTag, song.ID); err != nil {
-				logger.Error("TRANSCODE", fmt.Sprintf("%s 转码失败，总耗时 %dms，原因: %s", songTag, time.Since(t0).Milliseconds(), lastLine(err.Error())))
+			if err := h.buildAudioRendition(taskCtx, &leftQueue, src, dir, t, songTag); err != nil {
+				logBuildFailure(songTag, t0, err)
 				return err
 			}
 		}
@@ -714,7 +766,7 @@ func (h *HLS) buildHLS(song *db.Song, dir string) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := h.buildVideoRendition(src, dir, songTag, song.ID); err != nil {
+		if err := h.buildVideoRendition(taskCtx, &leftQueue, src, dir, songTag); err != nil {
 			errCh <- err
 		}
 	}()
@@ -724,7 +776,7 @@ func (h *HLS) buildHLS(song *db.Song, dir string) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := h.buildAudioRendition(src, dir, track, songTag, song.ID); err != nil {
+			if err := h.buildAudioRendition(taskCtx, &leftQueue, src, dir, track, songTag); err != nil {
 				errCh <- err
 			}
 		}()
@@ -735,7 +787,7 @@ func (h *HLS) buildHLS(song *db.Song, dir string) error {
 
 	for err := range errCh {
 		if err != nil {
-			logger.Error("TRANSCODE", fmt.Sprintf("%s 转码失败，总耗时 %dms，原因: %s", songTag, time.Since(t0).Milliseconds(), lastLine(err.Error())))
+			logBuildFailure(songTag, t0, err)
 			return err
 		}
 	}
@@ -743,6 +795,15 @@ func (h *HLS) buildHLS(song *db.Song, dir string) error {
 	_ = os.WriteFile(h.completeMarkerPath(song.ID), []byte(fmt.Sprintf("%d|%d", CacheVersion, time.Now().UnixMilli())), 0o644)
 	logger.Info("TRANSCODE", fmt.Sprintf("%s 全部轨道转码完成，总耗时 %dms", songTag, time.Since(t0).Milliseconds()))
 	return nil
+}
+
+// logBuildFailure 按失败类型输出日志：离队取消记为提示，其它记为错误。
+func logBuildFailure(songTag string, t0 time.Time, err error) {
+	if errors.Is(err, errTranscodeCanceled) {
+		logger.Info("TRANSCODE", fmt.Sprintf("%s 转码已取消（离队），总耗时 %dms", songTag, time.Since(t0).Milliseconds()))
+		return
+	}
+	logger.Error("TRANSCODE", fmt.Sprintf("%s 转码失败，总耗时 %dms，原因: %s", songTag, time.Since(t0).Milliseconds(), lastLine(err.Error())))
 }
 
 func titleOrFilename(song *db.Song) string {
@@ -779,16 +840,16 @@ func (h *HLS) isFresh(id int64, srcPath string) bool {
 	return true
 }
 
-func (h *HLS) isBuilding(id int64) bool {
+func (h *HLS) buildingKind(id int64) (TaskKind, bool) {
 	h.buildingMu.Lock()
 	defer h.buildingMu.Unlock()
-	_, ok := h.building[id]
-	return ok
+	k, ok := h.building[id]
+	return k, ok
 }
 
-func (h *HLS) markBuilding(id int64) {
+func (h *HLS) markBuilding(id int64, kind TaskKind) {
 	h.buildingMu.Lock()
-	h.building[id] = struct{}{}
+	h.building[id] = kind
 	h.buildingMu.Unlock()
 }
 
@@ -817,9 +878,24 @@ func (h *HLS) clearBuildError(id int64) {
 	h.errMu.Unlock()
 }
 
+// IsCached 判断歌曲是否已有可复用的完整转码缓存（.complete 且版本/时间有效）。
+func (h *HLS) IsCached(song *db.Song) bool {
+	return h.isFresh(song.ID, song.Filepath)
+}
+
 // Ensure 返回可用的 master.m3u8 路径。若歌曲尚未转码，则立即写出 master、
 // 清空旧产物，并把耗时转码丢到后台执行（渐进式，不阻塞请求）。
+// 队列任务：歌曲离开 playing/waiting 队列时会被取消。
 func (h *HLS) Ensure(song *db.Song) (string, error) {
+	return h.ensure(song, TaskQueue)
+}
+
+// EnsureManual 手动缓存任务：在后台跑完并写入 .complete，不因歌曲不在队列被取消（S4）。
+func (h *HLS) EnsureManual(song *db.Song) (string, error) {
+	return h.ensure(song, TaskManual)
+}
+
+func (h *HLS) ensure(song *db.Song, kind TaskKind) (string, error) {
 	id := song.ID
 	songTag := fmt.Sprintf(`[歌曲 id=%d "%s"]`, id, titleOrFilename(song))
 
@@ -828,18 +904,18 @@ func (h *HLS) Ensure(song *db.Song) (string, error) {
 		return h.MasterPath(id), nil
 	}
 
-	if h.isBuilding(id) {
-		logger.Info("TRANSCODE", fmt.Sprintf("%s 已有转码任务在后台进行中，本次请求直接复用该任务", songTag))
-		return h.MasterPath(id), nil
-	}
-
 	// 检查与标记在同一把锁内完成，避免并发请求重复创建任务。
 	h.buildingMu.Lock()
 	if _, ok := h.building[id]; ok {
+		// 已有队列任务在跑时收到手动缓存请求：升级为手动任务，不再随离队取消。
+		if kind == TaskManual {
+			h.building[id] = TaskManual
+		}
 		h.buildingMu.Unlock()
+		logger.Info("TRANSCODE", fmt.Sprintf("%s 已有转码任务在后台进行中，本次请求直接复用该任务", songTag))
 		return h.MasterPath(id), nil
 	}
-	h.building[id] = struct{}{}
+	h.building[id] = kind
 	h.buildingMu.Unlock()
 
 	// 清空旧目录（上一次失败/源文件替换留下的半成品），立即写出 master。
@@ -862,7 +938,7 @@ func (h *HLS) Ensure(song *db.Song) (string, error) {
 			defer func() { <-TranscodeSem }()
 			logger.Info("TRANSCODE", fmt.Sprintf("%s 进入转码队列，当前并行任务数 %d/%d", songTag, len(TranscodeSem), cap(TranscodeSem)))
 		}
-		if err := h.buildHLS(song, dir); err != nil {
+		if err := h.buildHLS(song, dir, kind); err != nil {
 			h.setBuildError(id, err)
 		}
 	}()
@@ -940,7 +1016,7 @@ func (h *HLS) CleanupExpired(getValidSongIds func() []int64) CleanupResult {
 			continue // 只处理「数字目录名=歌曲id」的规范产物
 		}
 		id, _ := strconv.ParseInt(entry.Name(), 10, 64)
-		if h.isBuilding(id) {
+		if _, building := h.buildingKind(id); building {
 			continue
 		}
 		scanned++
