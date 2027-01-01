@@ -1,7 +1,6 @@
 services:
   jiayue-ktv:
-    # image: ghcr.io/chuanwen168/jiayuektv-go:latest  # 海外源；想用指定版本可改成指定版本比如1.0.5
-    image: ccr.ccs.tencentyun.com/chuanwen168/jiayuektv-go:latest   # 国内源（腾讯云），任选其一，推荐腾讯云，国内拉取快
+    image: ghcr.io/pelico/jiayuektv-go:latest   # 本仓库 CI 推送的镜像；海外拉取慢可自建国内镜像源
     container_name: jiayue-ktv
     restart: unless-stopped
     ports:
@@ -10,7 +9,7 @@ services:
       - TZ=Asia/Shanghai
       - PORT=8080
       - DATA_DIR=/data
-      - ADMIN_PASSWORD=admin888          # 管理后台("/admin")登录密码，建议立即修改
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:?请在同目录 .env 文件中设置 ADMIN_PASSWORD}          # 管理后台("/admin")登录密码，建议立即修改
       - VAAPI_DEVICE=/dev/dri/renderD128 # 核显硬件转码用，没有核显就删掉这行。非核显，需要换成指定挂载点
       - HLS_CACHE_MAX_AGE_DAYS=3         # 转码缓存超过几天没人点就自动清理
     volumes:

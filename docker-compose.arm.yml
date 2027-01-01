@@ -52,7 +52,7 @@ services:
       - SINGER_DIR=/singer
       # 预置管理员密码：仅当从未设置过密码时生效（后台 /admin 首次登录用），
       # 设置过之后改密码请到后台「修改密码」。留空则走首次设置流程。
-      - ADMIN_PASSWORD=admin888
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:?请在同目录 .env 文件中设置 ADMIN_PASSWORD}
       # VAAPI 渲染节点路径，容器内代码会先探测该路径、不可用时自动探测
       # /dev/dri/renderD128、renderD129、card0 等常见候选节点。
       - VAAPI_DEVICE=/dev/dri/renderD128
