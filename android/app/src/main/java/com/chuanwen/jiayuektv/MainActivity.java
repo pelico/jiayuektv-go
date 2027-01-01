@@ -112,6 +112,12 @@ public class MainActivity extends AppCompatActivity {
     private TextView tvInfo;
     private TextView effectToast;
     private Button btnPlay, btnRepeat, btnNext, btnVolDown, btnVolUp, btnVoice, btnScan, btnSettings;
+    private Button btnMic;
+    private VoiceSink voiceSink;
+    private VoiceMic voiceMic;
+    private org.json.JSONArray micSinks;
+    private int micSinkIdx = 0;
+    private int micCompMs = 120;
     private CtrlWS ctrlWS;
 
     // ---- 原生点歌面板（KtvPicker，v3 融合点歌界面）----
@@ -301,6 +307,8 @@ public class MainActivity extends AppCompatActivity {
         btnVoice = findViewById(R.id.btnVoice);
         btnScan = findViewById(R.id.btnScan);
         btnSettings = findViewById(R.id.btnSettings);
+        btnMic = findViewById(R.id.btnMic);
+        micCompMs = spCompInit();
 
         // 原生点歌面板（v3 融合界面：左 点歌/收藏/已点 + 右 暂停/原唱/重唱/切歌/调 + 顶栏下一曲/音轨/在线）
         picker = new KtvPicker(this);
@@ -457,6 +465,13 @@ public class MainActivity extends AppCompatActivity {
             showSettingsDialog();
             touch();
         });
+        if (btnMic != null) {
+            btnMic.setOnClickListener(v -> {
+                touch();
+                showMicDialog();
+            });
+            ensureVoiceSink();
+        }
 
         // 点击屏幕空白区（视频区）：逐级收起 面板 → 底部 dock → 隐藏 UI
         touchLayer.setOnClickListener(v -> {
@@ -1400,6 +1415,315 @@ public class MainActivity extends AppCompatActivity {
 
     /** 设置页：服务器地址 + 播放模式(HLS 默认) + 播完随机播放 + 切歌默认请求。
      *  直连模式固定 VLC 内核，HLS 固定 Media3。 */
+    // ================= 手机话筒（P2P UDP 直连电视）与录音作品 =================
+
+    private int spCompInit() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE).getInt("mic_comp_ms", 120);
+    }
+
+    private void ensureVoiceSink() {
+        if (voiceSink != null && voiceSink.isRunning()) return;
+        voiceSink = new VoiceSink(new VoiceSink.Listener() {
+            @Override public long songId() { return playingSongId; }
+            @Override public long positionMs() {
+                long p = currentStreamOffsetMs + (core != null ? core.getPosition() : 0);
+                return Math.max(0, p);
+            }
+            @Override public int track() { return voiceOriginal ? 0 : 1; }
+            @Override public void onMicCount(int activeMics) {
+                if (btnMic != null) btnMic.setText(activeMics > 0 ? "话筒●" : "话筒");
+            }
+        });
+        voiceSink.start();
+    }
+
+    private boolean ensureMicPermission() {
+        if (android.os.Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission("android.permission.RECORD_AUDIO") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 7788);
+            Toast.makeText(this, "请允许「麦克风」权限后再点话筒", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        return true;
+    }
+
+    private String localIpv4() {
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> en = java.net.NetworkInterface.getNetworkInterfaces();
+            while (en != null && en.hasMoreElements()) {
+                java.net.NetworkInterface ni = en.nextElement();
+                java.util.Enumeration<java.net.InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    java.net.InetAddress a = addrs.nextElement();
+                    if (!a.isLoopbackAddress() && a instanceof java.net.Inet4Address) return a.getHostAddress();
+                }
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    private org.json.JSONObject currentMicSink() {
+        if (micSinks == null || micSinks.length() == 0) return null;
+        int idx = Math.floorMod(micSinkIdx, micSinks.length());
+        return micSinks.optJSONObject(idx);
+    }
+
+    private void showMicDialog() {
+        ensureVoiceSink();
+        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(20);
+        root.setPadding(pad, dp(8), pad, dp(8));
+
+        TextView title = new TextView(this);
+        title.setText("手机话筒（P2P 直连电视，声音不经过服务器）");
+        title.setTextSize(16);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        root.addView(title);
+
+        final TextView tvStatus = new TextView(this);
+        tvStatus.setTextSize(14);
+        tvStatus.setPadding(0, dp(6), 0, dp(6));
+        tvStatus.setText("正在搜索局域网内的电视接收器…");
+        root.addView(tvStatus);
+
+        final Button bTarget = new Button(this);
+        bTarget.setText("刷新电视列表");
+        root.addView(bTarget);
+
+        final Button bLive = new Button(this);
+        bLive.setText("开启实时话筒");
+        root.addView(bLive);
+
+        final Button bPtt = new Button(this);
+        bPtt.setText("按住说话（免耳机防啸叫，松开即停）");
+        root.addView(bPtt);
+
+        final EditText etNick = new EditText(this);
+        etNick.setSingleLine(true);
+        etNick.setHint("录音昵称（作品署名）");
+        etNick.setText(sp.getString("mic_nick", "手机麦"));
+        root.addView(etNick);
+
+        final Button bRec = new Button(this);
+        bRec.setText("开始录音（唱完生成伴奏+人声作品）");
+        root.addView(bRec);
+
+        LinearLayout compRow = new LinearLayout(this);
+        compRow.setOrientation(LinearLayout.HORIZONTAL);
+        compRow.setGravity(Gravity.CENTER_VERTICAL);
+        Button bCompDec = new Button(this);
+        bCompDec.setText("人声提前 -50ms");
+        Button bCompInc = new Button(this);
+        bCompInc.setText("人声延后 +50ms");
+        final TextView tvComp = new TextView(this);
+        tvComp.setTextSize(13);
+        tvComp.setGravity(Gravity.CENTER);
+        compRow.addView(bCompDec, new LinearLayout.LayoutParams(0, ViewGroup_LayoutParams(), 1f));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup_LayoutParams(), 1.3f);
+        compRow.addView(tvComp, tlp);
+        compRow.addView(bCompInc, new LinearLayout.LayoutParams(0, ViewGroup_LayoutParams(), 1f));
+        root.addView(compRow);
+
+        TextView tip = new TextView(this);
+        tip.setTextSize(12);
+        tip.setText("提示：电视扬声器放人声，戴有线耳机在手机上监听最佳；不戴耳机建议用「按住说话」，防止麦克风收回电视人声产生啸叫。蓝牙耳机有延迟不建议监听。混音作品在手机点歌页 /m/ 的「作品」标签收听。");
+        tip.setPadding(0, dp(8), 0, 0);
+        root.addView(tip);
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(root);
+        final AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("话筒与录音")
+                .setView(sv)
+                .setNegativeButton("收起", null)
+                .create();
+
+        final Runnable[] refreshUi = new Runnable[1];
+        final java.util.concurrent.atomic.AtomicBoolean wantLive = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final Runnable[] applyTargetAndLive = new Runnable[1];
+
+        final VoiceMic.Callback cb = new VoiceMic.Callback() {
+            @Override public void onState(boolean liveOn, boolean recording) {
+                refreshUi[0].run();
+            }
+            @Override public void onToast(String msg) {
+                Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
+            }
+            @Override public void onUploaded(boolean ok, String message, String playUrl) {
+                refreshUi[0].run();
+            }
+        };
+
+        refreshUi[0] = () -> {
+            VoiceMic m = voiceMic;
+            boolean live = m != null && m.isLiveOn();
+            boolean ptt = m != null && m.isPttOn();
+            boolean rec = m != null && m.isRecording();
+            bLive.setText(live ? "关闭实时话筒（当前开启）" : "开启实时话筒");
+            bPtt.setText(ptt ? "松开结束说话…" : "按住说话（免耳机防啸叫，松开即停）");
+            bRec.setText(rec ? "停止录音并上传混音（录音中…）" : "开始录音（唱完生成伴奏+人声作品）");
+            bRec.setEnabled(true);
+            tvComp.setText("伴奏对齐补偿\n" + micCompMs + "ms");
+            org.json.JSONObject s = currentMicSink();
+            if (s == null) {
+                tvStatus.setText("未搜到电视接收器。请确认电视端悠悠K歌已打开，点下方「刷新电视列表」。");
+                bTarget.setText("刷新电视列表");
+            } else {
+                String ip = s.optString("ip", "");
+                int port = s.optInt("port", VoiceProtocol.DEFAULT_PORT);
+                boolean isSelf = ip.equals(localIpv4());
+                bTarget.setText("目标电视：" + ip + ":" + port + "（点击切换）");
+                StringBuilder sb = new StringBuilder();
+                sb.append("可用接收器 ").append(micSinks.length()).append(" 台");
+                if (s.optLong("song_id", -1) > 0) {
+                    sb.append(" · 正在播放 ").append(s.optLong("position_ms", 0) / 1000).append("s");
+                }
+                if (isSelf) sb.append("\n注意：目标就是本机，外放唱歌会啸叫！本机自唱请戴耳机，或改用另一台设备。");
+                else if (ptt || live) sb.append(" · 话筒直播中 → ").append(ip);
+                else sb.append(" · 就绪");
+                tvStatus.setText(sb.toString());
+            }
+        };
+
+        applyTargetAndLive[0] = () -> {
+            if (voiceMic == null) {
+                voiceMic = new VoiceMic(this, cb);
+                voiceMic.setCompMs(micCompMs);
+                voiceMic.start();
+            }
+            org.json.JSONObject s = currentMicSink();
+            if (s != null) {
+                String ip = s.optString("ip", "");
+                int port = s.optInt("port", VoiceProtocol.DEFAULT_PORT);
+                voiceMic.setTarget(new java.net.InetSocketAddress(ip, port));
+            }
+            voiceMic.setLive(wantLive.get());
+            refreshUi[0].run();
+        };
+
+        Runnable fetchSinks = () -> new Thread(() -> {
+            try {
+                Api.HttpResult r = Api.get("/api/voice/sinks");
+                org.json.JSONObject j = new org.json.JSONObject(r.body);
+                final org.json.JSONArray arr = j.optJSONArray("sinks");
+                ui.post(() -> {
+                    micSinks = arr != null ? arr : new org.json.JSONArray();
+                    if (micSinkIdx >= micSinks.length()) micSinkIdx = 0;
+                    if (wantLive.get()) applyTargetAndLive[0].run();
+                    refreshUi[0].run();
+                });
+            } catch (Exception e) {
+                ui.post(() -> tvStatus.setText("搜索失败：" + e.getMessage() + "（检查设置里的服务器地址）"));
+            }
+        }).start();
+
+        bTarget.setOnClickListener(v -> {
+            if (micSinks == null || micSinks.length() == 0) {
+                fetchSinks.run();
+            } else if (micSinks.length() > 1) {
+                micSinkIdx = (micSinkIdx + 1) % micSinks.length();
+                if (voiceMic != null && voiceMic.isLiveOn()) applyTargetAndLive[0].run();
+                refreshUi[0].run();
+            } else {
+                fetchSinks.run();
+            }
+        });
+
+        bLive.setOnClickListener(v -> {
+            if (!ensureMicPermission()) return;
+            wantLive.set(!(voiceMic != null && voiceMic.isLiveOn()));
+            if (wantLive.get() && currentMicSink() == null) {
+                Toast.makeText(this, "正在查找电视…找到后自动开启", Toast.LENGTH_SHORT).show();
+                fetchSinks.run();
+            } else {
+                applyTargetAndLive[0].run();
+            }
+        });
+
+        bPtt.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN:
+                    if (ensureMicPermission()) {
+                        if (voiceMic == null) applyTargetAndLive[0].run();
+                        if (voiceMic != null) {
+                            org.json.JSONObject s = currentMicSink();
+                            if (s != null) voiceMic.setTarget(new java.net.InetSocketAddress(s.optString("ip", ""), s.optInt("port", VoiceProtocol.DEFAULT_PORT)));
+                            voiceMic.setPtt(true);
+                            refreshUi[0].run();
+                        }
+                    }
+                    return true;
+                case android.view.MotionEvent.ACTION_UP:
+                case android.view.MotionEvent.ACTION_CANCEL:
+                    if (voiceMic != null) voiceMic.setPtt(false);
+                    refreshUi[0].run();
+                    return true;
+            }
+            return false;
+        });
+
+        bRec.setOnClickListener(v -> {
+            if (!ensureMicPermission()) return;
+            if (voiceMic != null && voiceMic.isRecording()) {
+                voiceMic.stopRecording(true);
+                return;
+            }
+            if (voiceMic == null) applyTargetAndLive[0].run();
+            org.json.JSONObject s = currentMicSink();
+            if (s == null) {
+                Toast.makeText(this, "请先搜到电视接收器", Toast.LENGTH_SHORT).show();
+                fetchSinks.run();
+                return;
+            }
+            long sid = s.optLong("song_id", -1);
+            if (sid <= 0) {
+                Toast.makeText(this, "电视当前未在播放歌曲，先点一首歌再录音", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            // 选伴唱音轨录音听感更干净；服务端若发现该音轨不存在会自动回退
+            int recTrack = s.optInt("track", 1);
+            String nick = etNick.getText().toString().trim();
+            sp.edit().putString("mic_nick", nick).apply();
+            if (voiceMic.startRecording(sid, s.optLong("position_ms", 0), recTrack, nick)) {
+                // 录音时也建议同时打开话筒让观众听到；保持用户当前话筒选择不强制改动
+                refreshUi[0].run();
+            } else {
+                Toast.makeText(this, "录音启动失败", Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        bCompDec.setOnClickListener(v -> {
+            micCompMs = Math.max(-500, micCompMs - 50);
+            sp.edit().putInt("mic_comp_ms", micCompMs).apply();
+            if (voiceMic != null) voiceMic.setCompMs(micCompMs);
+            refreshUi[0].run();
+        });
+        bCompInc.setOnClickListener(v -> {
+            micCompMs = Math.min(1000, micCompMs + 50);
+            sp.edit().putInt("mic_comp_ms", micCompMs).apply();
+            if (voiceMic != null) voiceMic.setCompMs(micCompMs);
+            refreshUi[0].run();
+        });
+
+        dlg.setOnDismissListener(d -> {
+            if (voiceMic != null) voiceMic.setPtt(false);
+            if (voiceMic != null && voiceMic.isLiveOn()) {
+                Toast.makeText(this, "话筒仍在后台开启，重新点顶栏「话筒」可关闭", Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        refreshUi[0].run();
+        dlg.show();
+        fetchSinks.run();
+    }
+
+    private int ViewGroup_LayoutParams() {
+        return LinearLayout.LayoutParams.WRAP_CONTENT;
+    }
+
     private void showSettingsDialog() {
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         String cur = sp.getString(KEY_SERVER, "");
@@ -2024,6 +2348,8 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        if (voiceSink != null) voiceSink.stop();
+        if (voiceMic != null) voiceMic.stop();
         super.onDestroy();
         ui.removeCallbacksAndMessages(null);
         cancelDirectWatchdog();

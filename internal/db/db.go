@@ -142,6 +142,19 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT
 );
 
+-- M6 录音作品：手机 K 歌录音上传后由服务端混音生成的作品记录。
+CREATE TABLE IF NOT EXISTS works (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  song_id INTEGER NOT NULL,
+  title TEXT DEFAULT '',
+  artist TEXT DEFAULT '',
+  nickname TEXT DEFAULT '我',
+  track INTEGER DEFAULT 1,            -- 录制时跟唱的音轨：0=原唱 1=伴唱
+  duration REAL DEFAULT 0,            -- 混音作品时长（秒）
+  file TEXT DEFAULT '',               -- 产物文件名（位于 works 目录）
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
 -- 1.0.5 性能索引：大曲库下筛选/榜单/历史聚合加速（IF NOT EXISTS 幂等，已有库启动时自动补建）。
 CREATE INDEX IF NOT EXISTS idx_songs_language ON songs(language);
 CREATE INDEX IF NOT EXISTS idx_songs_genre ON songs(genre);

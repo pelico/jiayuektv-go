@@ -34,15 +34,18 @@ import (
 	"ktvhome/internal/hls"
 	"ktvhome/internal/logger"
 	"ktvhome/internal/scanner"
+	"ktvhome/internal/voice"
 	"ktvhome/internal/ws"
 )
 
 var (
-	cfg *config.Config
-	adm *admin.Admin
-	h   *hls.HLS
-	sc  *scanner.Scanner
-	hub *ws.Hub
+	cfg        *config.Config
+	adm        *admin.Admin
+	h          *hls.HLS
+	sc         *scanner.Scanner
+	hub        *ws.Hub
+	voiceReg   *voice.Registry
+	voiceWorks *voice.Works
 
 	webDir string
 
@@ -102,6 +105,12 @@ func main() {
 	h.EnsureDir()
 	sc = &scanner.Scanner{MVDirs: cfg.MVDirs, MVNetDir: cfg.MVNetDir, RemoveHLS: h.Remove}
 	hub = ws.NewHub()
+	voiceReg = voice.NewRegistry()
+	worksDir := os.Getenv("WORKS_DIR")
+	if worksDir == "" {
+		worksDir = filepath.Join(cfg.DataDir, "works")
+	}
+	voiceWorks = &voice.Works{Dir: worksDir}
 	hub.GetQueue = queuePayload
 
 	mux := http.NewServeMux()
@@ -242,6 +251,14 @@ func registerRoutes(mux *http.ServeMux) {
 
 	// ---------- 预载预热（安卓 TV 播放超过 30s 后预热下一首转码缓存） ----------
 	mux.HandleFunc("POST /api/preload", handlePreload)
+
+	// 手机当话筒（M5/M6）：服务端只做 P2P 地址/进度信令与作品混音，声音包 UDP 直连不经过本服务
+	mux.HandleFunc("POST /api/voice/sink", voiceReg.HandleSinkRegister)
+	mux.HandleFunc("GET /api/voice/sinks", voiceReg.HandleSinksGet)
+	mux.HandleFunc("GET /api/works", voiceWorks.HandleList)
+	mux.HandleFunc("POST /api/works", voiceWorks.HandleUpload)
+	mux.HandleFunc("GET /api/works/{id}/file", voiceWorks.HandleFile)
+	mux.HandleFunc("DELETE /api/works/{id}", voiceWorks.HandleDelete)
 
 	// ---------- TV 滚动欢迎语 ----------
 	// GET /api/welcome（公开，TV 端读取）；PUT /api/admin/welcome（后台设置）

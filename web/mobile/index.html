@@ -327,6 +327,7 @@ input[type=range].eq-slider::-moz-range-thumb{width:20px;height:20px;border-radi
     <div class="tab active" onclick="switchTab('search',this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>点歌</div>
     <div class="tab" onclick="switchTab('queue',this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>队列</div>
     <div class="tab" onclick="switchTab('remote',this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>互动</div>
+    <div class="tab" onclick="switchTab('works',this)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>作品</div>
   </div>
 </header>
 
@@ -499,6 +500,15 @@ input[type=range].eq-slider::-moz-range-thumb{width:20px;height:20px;border-radi
 
 </div>
 
+<div id="tab-works" style="display:none;padding:14px 16px">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+    <div style="font-weight:700;font-size:15px">🎤 我的 K 歌作品</div>
+    <button onclick="renderWorks()" style="padding:6px 12px;border-radius:8px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:#fff;font-size:13px">刷新</button>
+  </div>
+  <div style="color:var(--muted,#9aa4b2);font-size:12px;margin-bottom:12px">在悠悠K歌 App 顶栏「话筒」里录制的歌曲会自动混音并出现在这里。</div>
+  <div id="works-list"></div>
+</div>
+
 <div id="queue-fab" onclick="switchTabByName('queue')">
   🎵 当前队列 <span class="fab-badge" id="fab-badge">0</span>
 </div>
@@ -511,17 +521,48 @@ nicknameInput.value = localStorage.getItem('ktv_nick') || '';
 nicknameInput.addEventListener('change', ()=>localStorage.setItem('ktv_nick', nicknameInput.value));
 
 // ===== Tabs =====
+
+async function renderWorks(){
+  const box=document.getElementById('works-list'); if(!box) return;
+  try{
+    const r=await fetch('/api/works'); const j=await r.json();
+    const list=(j&&j.works)||[];
+    if(!list.length){ box.innerHTML='<div style="padding:28px 0;text-align:center;color:#9aa4b2;font-size:14px">还没有作品，打开 App 顶栏「话筒」录一首吧</div>'; return; }
+    box.innerHTML='';
+    list.forEach(w=>{
+      const d=document.createElement('div');
+      d.style.cssText='background:rgba(255,255,255,.06);border-radius:12px;padding:12px;margin-bottom:10px';
+      const dur=Math.round(w.duration||0);
+      d.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <div style="min-width:0"><div style="font-weight:600;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(w.title)}</div>
+          <div style="font-size:12px;color:#9aa4b2;margin-top:2px">${esc(w.artist||'')} · ${esc(w.nickname||'我')} · ${Math.floor(dur/60)}:${String(dur%60).padStart(2,'0')}</div></div>
+          <button data-del="${w.id}" style="margin-left:10px;padding:5px 10px;border-radius:8px;border:none;background:rgba(255,80,80,.2);color:#ff8585;font-size:12px">删除</button>
+        </div><audio controls preload="none" src="${w.url}" style="width:100%;height:36px"></audio>`;
+      d.querySelector('button').onclick=async()=>{
+        if(!confirm('删除作品《'+w.title+'》？')) return;
+        await fetch('/api/works/'+w.id,{method:'DELETE'});
+        renderWorks();
+      };
+      box.appendChild(d);
+    });
+  }catch(e){
+    box.innerHTML='<div style="padding:20px 0;color:#ff8585">加载作品失败</div>';
+  }
+}
+
 function switchTab(name, el){
   document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
   if(el) el.classList.add('active');
   document.getElementById('tab-search').style.display = name==='search' ? 'block' : 'none';
   document.getElementById('tab-queue').style.display = name==='queue' ? 'block' : 'none';
   document.getElementById('tab-remote').style.display = name==='remote' ? 'block' : 'none';
+  const tw=document.getElementById('tab-works'); if(tw) tw.style.display = name==='works' ? 'block' : 'none';
   if(name==='queue') renderQueue();
+  if(name==='works') renderWorks();
 }
 function switchTabByName(name){
   const tabs=document.querySelectorAll('.tab');
-  const idx={'search':0,'queue':1,'remote':2}[name]||0;
+  const idx={'search':0,'queue':1,'remote':2,'works':3}[name]||0;
   switchTab(name, tabs[idx]);
 }
 

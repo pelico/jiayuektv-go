@@ -215,6 +215,19 @@
                 android:textSize="16sp" />
 
             <Button
+                android:id="@+id/btnMic"
+                style="?android:attr/borderlessButtonStyle"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_margin="3dp"
+                android:layout_weight="1"
+                android:background="@drawable/btn_ctrl"
+                android:minWidth="0dp"
+                android:text="话筒"
+                android:textColor="#FFFFFFFF"
+                android:textSize="16sp" />
+
+            <Button
                 android:id="@+id/btnScan"
                 style="?android:attr/borderlessButtonStyle"
                 android:layout_width="0dp"
