@@ -1661,7 +1661,9 @@ public class KtvPicker {
     }
 
     private void hideUISilently() {
-        if ("none".equals(layer)) return;
+        // A1：调用方（定时器/handleBackKey）都是在 layer=none 时调用；
+        // 面板打开时不允许隐藏，这里只在非 none 时直接返回。
+        if (!"none".equals(layer)) return;
         uiHidden = true;
         dockHidden = false;
         setControlsVisible(false);
