@@ -39,7 +39,12 @@ const CompleteMarker = ".complete"
 // CacheVersion 转码产物格式版本。每次改变转码参数/切片策略（如新增关键帧
 // 校验、码率限制）都递增，旧版本缓存会被 isFresh 判定失效并自动重建，
 // 避免"旧逻辑生成的坏缓存（从中间起播/码率过高）被直接复用"。
-const CacheVersion = 2
+//
+// v3：h264 直拷贝显式加 h264_mp4toannexb。部分 mp4（如 1920x1080 Main@4.0、
+// 双 mp3 音轨的文件）codec_tag 不规范，ffmpeg 不会自动插入该 bsf，直拷贝出的
+// TS 分片是坏的（整个分片被当成一个 access unit，播放器解码报
+// "missing picture in access unit / non-existing SPS 0"），必须重建缓存。
+const CacheVersion = 3
 
 var (
 	safeVideoCodecs = map[string]bool{"h264": true}
@@ -507,7 +512,9 @@ func (h *HLS) buildVideoRendition(src, dir, songTag string, songID int64) error 
 	// 若源开头关键帧过晚（如从视频中间裁剪的素材、开头无 IDR），copy 切片会
 	// 从第一个关键帧处开始，播放器表现为"从中间开始播放"，此时必须转码保证从 0 起播。
 	if safeVideoCodecs[codec] && firstKey >= 0 && firstKey < 1.0 {
-		args := append(append([]string{}, common...), append([]string{"-c:v", "copy"}, out...)...)
+		// 必须显式指定 h264_mp4toannexb：部分 mp4 的 codec_tag 不规范，ffmpeg 不会
+		// 自动插入该 bsf，直拷贝出的 mpegts 分片损坏（解码器报 missing picture）。
+		args := append(append([]string{}, common...), append([]string{"-c:v", "copy", "-bsf:v", "h264_mp4toannexb"}, out...)...)
 		if err := runFFmpegFor(songID, args...); err == nil {
 			logger.Info("TRANSCODE", fmt.Sprintf("%s 视频轨: 直接封装拷贝(copy)完成，耗时 %dms，未使用核显", songTag, time.Since(t0).Milliseconds()))
 			return nil
