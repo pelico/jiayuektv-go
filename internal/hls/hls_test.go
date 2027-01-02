@@ -1,6 +1,7 @@
 package hls
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -374,4 +375,185 @@ func TestEnsurePromotesBuildingPreload(t *testing.T) {
 	h.unmarkBuilding(manSong.ID)
 	h.unmarkBuilding(p1.ID)
 	h.unmarkBuilding(p2.ID)
+}
+
+// TestPreemptedManualRequeuesImmediatelyWhenPlayed 复现 PR #4：
+// 1 个槽位下手动缓存 B 被当前播放 A 抢占进入 15s 重排等待；A 离开释放槽位后再次点播 B，
+// B 应立即唤醒重排并在 1s 内启动 ffmpeg，而不是空等剩余的重排延迟。
+func TestPreemptedManualRequeuesImmediatelyWhenPlayed(t *testing.T) {
+	t.Setenv("FAKE_MODE", "exec-sleep")
+	t.Setenv("FAKE_SLEEP", "30")
+	h, base, logFile := setupHLSTest(t)
+	h.sem = newPrioSem(1)
+
+	bSong := *base
+	bSong.ID = 21
+	bSong.Title = "被抢占的手动缓存B"
+	aSong := *base
+	aSong.ID = 22
+	aSong.Title = "当前播放A"
+	if _, err := db.DB.Exec("INSERT INTO songs (id, filename, filepath, title) VALUES (?, 'b.mp4', ?, 'B'), (?, 'a.mp4', ?, 'A')", bSong.ID, bSong.Filepath, aSong.ID, aSong.Filepath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec("INSERT INTO queue (song_id, status) VALUES (?, 'playing')", aSong.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.EnsureManual(&bSong); err != nil {
+		t.Fatal(err)
+	}
+	bDir := h.OutDir(bSong.ID)
+	aDir := h.OutDir(aSong.ID)
+	waitCond(t, 3*time.Second, func() bool {
+		h.buildingMu.Lock()
+		defer h.buildingMu.Unlock()
+		tk := h.tasks[bSong.ID]
+		return tk != nil && tk.holdingSlot && len(readLines(t, logFile)) >= 1
+	}, "B 手动缓存启动 ffmpeg 并占用唯一槽位")
+
+	// A 点播抢占 B。
+	if _, err := h.Ensure(&aSong); err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 5*time.Second, func() bool {
+		h.buildingMu.Lock()
+		defer h.buildingMu.Unlock()
+		tkB := h.tasks[bSong.ID]
+		tkA := h.tasks[aSong.ID]
+		bPlaying := false
+		for _, ln := range readLines(t, logFile) {
+			if strings.Contains(ln, aDir) {
+				bPlaying = true
+				break
+			}
+		}
+		return bPlaying && tkB != nil && tkB.inBackoff && tkA != nil && tkA.holdingSlot
+	}, "B 被抢占进入重排休眠、A 正在占用槽位")
+
+	// A 离开队列并移除任务，让唯一槽位空闲出来。
+	if _, err := db.DB.Exec("DELETE FROM queue WHERE song_id = ?", aSong.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.unmarkBuilding(aSong.ID)
+	waitCond(t, 3*time.Second, func() bool {
+		p := h.sem
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.used == 0 && len(p.waiters) == 0
+	}, "A 释放后转码槽位完全空闲")
+
+	// 用户切到 B：即使 B 还在重排等待期、槽位又空着，也应在 1 秒内启动 ffmpeg。
+	if _, err := db.DB.Exec("INSERT INTO queue (song_id, status) VALUES (?, 'playing')", bSong.ID); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now()
+	if _, err := h.Ensure(&bSong); err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 3*time.Second, func() bool {
+		n := 0
+		for _, ln := range readLines(t, logFile) {
+			if strings.Contains(ln, bDir) {
+				n++
+			}
+		}
+		return n >= 2
+	}, "B 被重新点播后启动第二次 ffmpeg")
+	if elapsed := time.Since(t0); elapsed > 1*time.Second {
+		t.Fatalf("B 被重新点播后等待 %s 才启动转码（要求 <= 1s），仍在空等重排延迟", elapsed)
+	}
+
+	h.unmarkBuilding(bSong.ID)
+}
+
+// TestPreemptedRequeuePreemptsLowPrioritySlotHolder 验证 PR #4 第 4 点推断：
+// 被抢占任务休眠等待期间，空出的槽位被另一低优先级任务 C 占上；随后 B 被点播并重排为 TaskPlay 时，
+// 重排分支补调的 preemptForPlay 应立即抢占 C，而不必等 C 转完整首。
+func TestPreemptedRequeuePreemptsLowPrioritySlotHolder(t *testing.T) {
+	t.Setenv("FAKE_MODE", "exec-sleep")
+	t.Setenv("FAKE_SLEEP", "30")
+	h, base, logFile := setupHLSTest(t)
+	h.sem = newPrioSem(1)
+
+	mk := func(id int64, title string) *db.Song {
+		s := *base
+		s.ID = id
+		s.Title = title
+		s.Filename = fmt.Sprintf("test-%d.mp4", id)
+		return &s
+	}
+	bSong := mk(23, "手动缓存B")
+	aSong := mk(24, "播放A")
+	cSong := mk(25, "手动缓存C")
+	for _, s := range []*db.Song{bSong, aSong, cSong} {
+		if _, err := db.DB.Exec("INSERT INTO songs (id, filename, filepath, title) VALUES (?, ?, ?, ?)", s.ID, s.Filename, s.Filepath, s.Title); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.DB.Exec("INSERT INTO queue (song_id, status) VALUES (?, 'playing')", aSong.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	countCalls := func(dir string) int {
+		n := 0
+		for _, ln := range readLines(t, logFile) {
+			if strings.Contains(ln, dir) {
+				n++
+			}
+		}
+		return n
+	}
+
+	_, _ = h.EnsureManual(bSong)
+	waitCond(t, 3*time.Second, func() bool {
+		h.buildingMu.Lock()
+		defer h.buildingMu.Unlock()
+		tk := h.tasks[bSong.ID]
+		return tk != nil && tk.holdingSlot
+	}, "B 占用唯一槽位")
+
+	_, _ = h.Ensure(aSong)
+	waitCond(t, 5*time.Second, func() bool {
+		h.buildingMu.Lock()
+		defer h.buildingMu.Unlock()
+		tkB := h.tasks[bSong.ID]
+		tkA := h.tasks[aSong.ID]
+		return tkB != nil && tkB.inBackoff && tkA != nil && tkA.holdingSlot
+	}, "B 进入重排休眠、A 持有槽位")
+
+	// C 手动缓存排队等待 A 释放槽位。
+	_, _ = h.EnsureManual(cSong)
+	waitCond(t, 3*time.Second, func() bool {
+		p := h.sem
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return len(p.waiters) == 1
+	}, "C 进入信号量等待队列")
+
+	// A 切走释放槽位，C 接手占用并运行 ffmpeg；B 此时仍在 15s 休眠期。
+	_, _ = db.DB.Exec("DELETE FROM queue WHERE song_id = ?", aSong.ID)
+	h.unmarkBuilding(aSong.ID)
+	cDir := h.OutDir(cSong.ID)
+	waitCond(t, 5*time.Second, func() bool {
+		h.buildingMu.Lock()
+		defer h.buildingMu.Unlock()
+		tkC := h.tasks[cSong.ID]
+		tkB := h.tasks[bSong.ID]
+		return tkC != nil && tkC.holdingSlot && countCalls(cDir) >= 1 && tkB != nil && tkB.inBackoff
+	}, "C 接手槽位运行且 B 仍在休眠")
+
+	// 点播 B：应立即唤醒并以 TaskPlay 重排、抢占正在运行的 C。
+	_, _ = db.DB.Exec("INSERT INTO queue (song_id, status) VALUES (?, 'playing')", bSong.ID)
+	t0 := time.Now()
+	_, _ = h.Ensure(bSong)
+	bDir := h.OutDir(bSong.ID)
+	waitCond(t, 4*time.Second, func() bool {
+		return countCalls(bDir) >= 2
+	}, "B 抢占 C 后启动第二次 ffmpeg")
+	if elapsed := time.Since(t0); elapsed > 1*time.Second {
+		t.Fatalf("B 唤醒重排后耗时 %s 才抢占 C 启动（要求 <= 1s）", elapsed)
+	}
+
+	h.unmarkBuilding(bSong.ID)
+	h.unmarkBuilding(cSong.ID)
 }

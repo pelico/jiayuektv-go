@@ -122,6 +122,8 @@ type buildTask struct {
 	holdingSlot bool               // 当前是否持有转码槽位
 	preempted   atomic.Bool        // 本次取消是否由「更高优先级抢占」触发（不记为构建失败）
 	stopped     atomic.Bool        // 外部主动删除/移除（Remove 等），不再自动重排
+	wakeCh      chan struct{}      // 缓冲为 1 的唤醒信号：抢占后休眠重排期间收到新请求时立即唤醒
+	inBackoff   bool               // 当前是否正处于抢占后的重排等待中（仅在 buildingMu 下读写）
 }
 
 // 任务取消/超时哨兵错误：命中后构建流程立即结束，不再尝试下一档编码。
@@ -1079,6 +1081,12 @@ func (h *HLS) unmarkBuilding(id int64) {
 		if t.cancel != nil {
 			t.cancel()
 		}
+		if t.wakeCh != nil {
+			select {
+			case t.wakeCh <- struct{}{}:
+			default:
+			}
+		}
 		delete(h.tasks, id)
 	}
 }
@@ -1163,6 +1171,14 @@ func (h *HLS) ensure(song *db.Song, kind TaskKind) (string, error) {
 		sem := h.sem
 		prioNow := int(t.kind)
 		needPreempt := t.kind == TaskPlay
+		// 若任务正处于抢占后的休眠重排期，票据早已用完（promote 是空操作），
+		// 必须唤醒它立即重新入队。检查与发送都在锁内完成，保证不会残留旧信号。
+		if t.inBackoff {
+			select {
+			case t.wakeCh <- struct{}{}:
+			default:
+			}
+		}
 		h.buildingMu.Unlock()
 
 		if sem != nil {
@@ -1174,7 +1190,7 @@ func (h *HLS) ensure(song *db.Song, kind TaskKind) (string, error) {
 		logger.Info("TRANSCODE", fmt.Sprintf("%s 已有转码任务在后台进行中，本次请求复用并提升优先级（当前类型 %d）", songTag, prioNow))
 		return h.MasterPath(id), nil
 	}
-	t := &buildTask{kind: kind}
+	t := &buildTask{kind: kind, wakeCh: make(chan struct{}, 1)}
 	h.tasks[id] = t
 	h.buildingMu.Unlock()
 
@@ -1251,28 +1267,49 @@ func (h *HLS) ensure(song *db.Song, kind TaskKind) (string, error) {
 				}
 				h.buildingMu.Lock()
 				kindNow := t.kind
+				manualKeepNow := t.manualKeep
 				h.buildingMu.Unlock()
-				if kindNow != TaskManual && !t.manualKeep && !isSongStillQueued(id) {
+				if kindNow != TaskManual && !manualKeepNow && !isSongStillQueued(id) {
 					logger.Info("TRANSCODE", fmt.Sprintf("%s 让出槽位后歌曲已不在队列，取消预热重排", songTag))
 					return
 				}
 				// 让槽先给当前播放使用；稍后重新排队恢复未完成的预热/缓存，避免预热只触发一次而永久丢失。
+				// 等待用可唤醒定时器而非 time.Sleep：若等待期间该歌被点播（ensure 复用并发 wakeCh），立即唤醒重排。
 				delay := 3 * time.Second
 				if kindNow == TaskManual && curKind == TaskManual {
 					delay = 15 * time.Second
 				}
-				logger.Info("TRANSCODE", fmt.Sprintf("%s 已被当前播放抢占让位，%s 后重新排队（不记为失败）", songTag, delay))
-				time.Sleep(delay)
-				if t.stopped.Load() {
-					return
+				logger.Info("TRANSCODE", fmt.Sprintf("%s 已被当前播放抢占让位，%s 后重新排队（不记为失败，期间收到请求立即重排）", songTag, delay))
+				h.buildingMu.Lock()
+				t.inBackoff = true
+				select {
+				case <-t.wakeCh:
+				default:
+				}
+				h.buildingMu.Unlock()
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-t.wakeCh:
+					timer.Stop()
 				}
 				h.buildingMu.Lock()
+				t.inBackoff = false
+				if t.stopped.Load() || h.tasks[id] != t {
+					h.buildingMu.Unlock()
+					return
+				}
+				kindAfter := t.kind
 				if h.sem != nil {
 					t.waiter = h.sem.enqueue(int(t.kind))
 				} else {
 					t.waiter = nil
 				}
 				h.buildingMu.Unlock()
+				// 唤醒后重新入队须再走一次抢占检查：休眠期间可能有低优先级任务占用了刚空出的槽位。
+				if kindAfter == TaskPlay {
+					h.preemptForPlay(id)
+				}
 				continue
 			}
 			h.setBuildError(id, err)
