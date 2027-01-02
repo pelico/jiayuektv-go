@@ -53,6 +53,7 @@ public class VoiceMic {
     private volatile boolean recording = false;
     private volatile InetSocketAddress target;
     private volatile int compMs = 120;
+    private volatile float srcGain = 1.0f; // 收音增益线性倍率（默认 0dB=1.0x）
 
     private int micSessionId;
     private AudioRecord recorder;
@@ -89,6 +90,8 @@ public class VoiceMic {
     public InetSocketAddress getTarget() { return this.target; }
     public void setCompMs(int ms) { this.compMs = Math.max(-2000, Math.min(2000, ms)); }
     public int getCompMs() { return compMs; }
+    /** 设置本机麦克风收音增益（dB），实时话筒与录音作品同时生效。 */
+    public void setGainDb(int db) { this.srcGain = VoiceGain.dbToLinear(db); }
 
     public synchronized void start() {
         if (running) return;
@@ -182,6 +185,7 @@ public class VoiceMic {
             udp.setTrafficClass(0x10); // IPTOS_LOWDELAY 低延迟优先
             reusablePkt = new DatagramPacket(new byte[VoiceProtocol.PACKET_BYTES], VoiceProtocol.PACKET_BYTES);
             byte[] frame = new byte[VoiceProtocol.PCM_BYTES];
+            byte[] gainFrame = new byte[VoiceProtocol.PCM_BYTES];
             boolean wasStreaming = false;
 
             while (running) {
@@ -192,6 +196,15 @@ public class VoiceMic {
                     off += n;
                 }
                 if (!running) break;
+
+                // 收音增益（软限幅）：0dB 时零拷贝直通原缓冲
+                byte[] pcmOut = frame;
+                float sg = srcGain;
+                if (sg != 1.0f) {
+                    System.arraycopy(frame, 0, gainFrame, 0, frame.length);
+                    VoiceGain.applyPcm16(gainFrame, gainFrame.length, sg);
+                    pcmOut = gainFrame;
+                }
 
                 // 1) 实时话筒：UDP 直发电视
                 boolean streamNow = liveOn || pttOn;
@@ -205,7 +218,7 @@ public class VoiceMic {
                     seqCounter++;
                     int flags = needFlagStart ? VoiceProtocol.FLAG_START : 0;
                     needFlagStart = false;
-                    byte[] pktBytes = VoiceProtocol.makePacket(micSessionId, flags, seqCounter, frame, frame.length);
+                    byte[] pktBytes = VoiceProtocol.makePacket(micSessionId, flags, seqCounter, pcmOut, pcmOut.length);
                     reusablePkt.setData(pktBytes, 0, pktBytes.length);
                     reusablePkt.setSocketAddress(dst);
                     udp.send(reusablePkt);
@@ -224,7 +237,7 @@ public class VoiceMic {
                 synchronized (fileLock) {
                     if (recording && wavOut != null) {
                         try {
-                            wavOut.write(frame, 0, frame.length);
+                            wavOut.write(pcmOut, 0, pcmOut.length);
                             wavDataBytes += frame.length;
                         } catch (IOException e) {
                             Log.w(TAG, "wav write error: " + e.getMessage());

@@ -52,7 +52,7 @@ public class VoiceSink {
     private final Map<Integer, MicStream> mics = new LinkedHashMap<>();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean running = false;
-    private volatile float gain = 1.0f;
+    private volatile float gain = VoiceGain.dbToLinear(VoiceGain.DEFAULT_SINK_DB);
     private DatagramSocket socket;
     private Thread rxThread, mixThread, hbThread;
     private AudioTrack track;
@@ -66,7 +66,9 @@ public class VoiceSink {
     public int getPort() { return port; }
     public boolean isRunning() { return running; }
 
-    public void setGain(float g) { gain = Math.max(0f, Math.min(2f, g)); }
+    public void setGain(float g) { gain = Math.max(0f, Math.min(16f, g)); }
+    /** 设置电视端话筒播放增益（dB），配合软限幅防爆音。 */
+    public void setGainDb(int db) { gain = VoiceGain.dbToLinear(db); }
 
     public synchronized boolean start() {
         if (running) return true;
@@ -242,9 +244,7 @@ public class VoiceSink {
                         playing = true;
                     }
                     for (int i = 0; i < VoiceProtocol.SAMPLES_PER_FRAME; i++) {
-                        int v = mix[i];
-                        if (v > 32767) v = 32767;
-                        if (v < -32768) v = -32768;
+                        int v = VoiceGain.softLimit(mix[i]);
                         out[i * 2] = (byte) (v & 0xFF);
                         out[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
                     }

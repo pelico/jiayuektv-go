@@ -118,6 +118,8 @@ public class MainActivity extends AppCompatActivity {
     private org.json.JSONArray micSinks;
     private int micSinkIdx = 0;
     private int micCompMs = 120;
+    private int micSinkGainDb = VoiceGain.DEFAULT_SINK_DB; // 电视本机话筒外放增益（默认 +6dB）
+    private int micSrcGainDb = VoiceGain.DEFAULT_SRC_DB;   // 本机麦克风收音增益（默认 0dB）
     private CtrlWS ctrlWS;
 
     // ---- 原生点歌面板（KtvPicker，v3 融合点歌界面）----
@@ -310,6 +312,9 @@ public class MainActivity extends AppCompatActivity {
         btnSettings = findViewById(R.id.btnSettings);
         btnMic = findViewById(R.id.btnMic);
         micCompMs = spCompInit();
+        SharedPreferences msp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        micSinkGainDb = msp.getInt("mic_sink_gain_db", VoiceGain.DEFAULT_SINK_DB);
+        micSrcGainDb = msp.getInt("mic_src_gain_db", VoiceGain.DEFAULT_SRC_DB);
 
         // 原生点歌面板（v3 融合界面：左 点歌/收藏/已点 + 右 暂停/原唱/重唱/切歌/调 + 顶栏下一曲/音轨/在线）
         picker = new KtvPicker(this);
@@ -1423,7 +1428,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void ensureVoiceSink() {
-        if (voiceSink != null && voiceSink.isRunning()) return;
+        if (voiceSink != null && voiceSink.isRunning()) {
+            voiceSink.setGainDb(micSinkGainDb);
+            return;
+        }
         voiceSink = new VoiceSink(new VoiceSink.Listener() {
             @Override public long songId() { return playingSongId; }
             @Override public long positionMs() {
@@ -1455,6 +1463,7 @@ public class MainActivity extends AppCompatActivity {
                 if (btnMic != null) btnMic.setText(activeMics > 0 ? "话筒●" : "话筒");
             }
         });
+        voiceSink.setGainDb(micSinkGainDb);
         voiceSink.start();
     }
 
@@ -1554,6 +1563,37 @@ public class MainActivity extends AppCompatActivity {
         compRow.addView(bCompInc, new LinearLayout.LayoutParams(0, ViewGroup_LayoutParams(), 1f));
         root.addView(compRow);
 
+        // 收音增益（手机麦克风发送前放大）与本机外放增益（电视接收后喇叭放大）分开调节，均带软限幅防爆音
+        LinearLayout srcGainRow = new LinearLayout(this);
+        srcGainRow.setOrientation(LinearLayout.HORIZONTAL);
+        srcGainRow.setGravity(Gravity.CENTER_VERTICAL);
+        final Button bSrcGainDec = new Button(this);
+        bSrcGainDec.setText("收音 -3dB");
+        final Button bSrcGainInc = new Button(this);
+        bSrcGainInc.setText("收音 +3dB");
+        final TextView tvSrcGain = new TextView(this);
+        tvSrcGain.setTextSize(13);
+        tvSrcGain.setGravity(Gravity.CENTER);
+        srcGainRow.addView(bSrcGainDec, new LinearLayout.LayoutParams(0, ViewGroup_LayoutParams(), 1f));
+        srcGainRow.addView(tvSrcGain, new LinearLayout.LayoutParams(0, ViewGroup_LayoutParams(), 1.3f));
+        srcGainRow.addView(bSrcGainInc, new LinearLayout.LayoutParams(0, ViewGroup_LayoutParams(), 1f));
+        root.addView(srcGainRow);
+
+        LinearLayout sinkGainRow = new LinearLayout(this);
+        sinkGainRow.setOrientation(LinearLayout.HORIZONTAL);
+        sinkGainRow.setGravity(Gravity.CENTER_VERTICAL);
+        final Button bSinkGainDec = new Button(this);
+        bSinkGainDec.setText("外放 -3dB");
+        final Button bSinkGainInc = new Button(this);
+        bSinkGainInc.setText("外放 +3dB");
+        final TextView tvSinkGain = new TextView(this);
+        tvSinkGain.setTextSize(13);
+        tvSinkGain.setGravity(Gravity.CENTER);
+        sinkGainRow.addView(bSinkGainDec, new LinearLayout.LayoutParams(0, ViewGroup_LayoutParams(), 1f));
+        sinkGainRow.addView(tvSinkGain, new LinearLayout.LayoutParams(0, ViewGroup_LayoutParams(), 1.3f));
+        sinkGainRow.addView(bSinkGainInc, new LinearLayout.LayoutParams(0, ViewGroup_LayoutParams(), 1f));
+        root.addView(sinkGainRow);
+
         TextView tip = new TextView(this);
         tip.setTextSize(12);
         tip.setText("提示：电视扬声器放人声，戴有线耳机在手机上监听最佳；不戴耳机建议用「按住说话」，防止麦克风收回电视人声产生啸叫。蓝牙耳机有延迟不建议监听。混音作品在手机点歌页 /m/ 的「作品」标签收听。");
@@ -1594,6 +1634,8 @@ public class MainActivity extends AppCompatActivity {
             bRec.setText(rec ? "停止录音并上传混音（录音中…）" : "开始录音（唱完生成伴奏+人声作品）");
             bRec.setEnabled(true);
             tvComp.setText("伴奏对齐补偿\n" + micCompMs + "ms");
+            tvSrcGain.setText("话筒收音增益（手机麦）\n" + VoiceGain.formatDb(micSrcGainDb));
+            tvSinkGain.setText("本机外放增益（电视喇叭）\n" + VoiceGain.formatDb(micSinkGainDb));
             org.json.JSONObject s = currentMicSink();
             if (s == null) {
                 tvStatus.setText("未搜到电视接收器。请确认电视端悠悠K歌已打开，点下方「刷新电视列表」。");
@@ -1621,6 +1663,7 @@ public class MainActivity extends AppCompatActivity {
                 voiceMic.setCompMs(micCompMs);
                 voiceMic.start();
             }
+            voiceMic.setGainDb(micSrcGainDb);
             org.json.JSONObject s = currentMicSink();
             if (s != null) {
                 String ip = s.optString("ip", "");
@@ -1732,6 +1775,31 @@ public class MainActivity extends AppCompatActivity {
             micCompMs = Math.min(1000, micCompMs + 50);
             sp.edit().putInt("mic_comp_ms", micCompMs).apply();
             if (voiceMic != null) voiceMic.setCompMs(micCompMs);
+            refreshUi[0].run();
+        });
+
+        bSrcGainDec.setOnClickListener(v -> {
+            micSrcGainDb = VoiceGain.stepDb(VoiceGain.SRC_STEPS, micSrcGainDb, -1);
+            sp.edit().putInt("mic_src_gain_db", micSrcGainDb).apply();
+            if (voiceMic != null) voiceMic.setGainDb(micSrcGainDb);
+            refreshUi[0].run();
+        });
+        bSrcGainInc.setOnClickListener(v -> {
+            micSrcGainDb = VoiceGain.stepDb(VoiceGain.SRC_STEPS, micSrcGainDb, 1);
+            sp.edit().putInt("mic_src_gain_db", micSrcGainDb).apply();
+            if (voiceMic != null) voiceMic.setGainDb(micSrcGainDb);
+            refreshUi[0].run();
+        });
+        bSinkGainDec.setOnClickListener(v -> {
+            micSinkGainDb = VoiceGain.stepDb(VoiceGain.SINK_STEPS, micSinkGainDb, -1);
+            sp.edit().putInt("mic_sink_gain_db", micSinkGainDb).apply();
+            ensureVoiceSink();
+            refreshUi[0].run();
+        });
+        bSinkGainInc.setOnClickListener(v -> {
+            micSinkGainDb = VoiceGain.stepDb(VoiceGain.SINK_STEPS, micSinkGainDb, 1);
+            sp.edit().putInt("mic_sink_gain_db", micSinkGainDb).apply();
+            ensureVoiceSink();
             refreshUi[0].run();
         });
 
