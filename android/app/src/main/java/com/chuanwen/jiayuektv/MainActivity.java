@@ -1489,6 +1489,12 @@ public class MainActivity extends AppCompatActivity {
         return micSinks.optJSONObject(idx);
     }
 
+    /** 供 KtvPicker 顶栏「话筒」按钮调起话筒面板。 */
+    void openMicDialogFromPicker() {
+        touch();
+        showMicDialog();
+    }
+
     private void showMicDialog() {
         ensureVoiceSink();
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -1737,7 +1743,10 @@ public class MainActivity extends AppCompatActivity {
         });
 
         refreshUi[0].run();
+        // 电视端打开面板时不自动聚焦昵称输入框弹起软键盘，默认焦点放到目标电视按钮上。
+        dlg.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         dlg.show();
+        bTarget.requestFocus();
         fetchSinks.run();
     }
 
@@ -1896,10 +1905,10 @@ public class MainActivity extends AppCompatActivity {
         RadioButton rbOrig = newOption(rg, "原唱");
         RadioButton rbLast = newOption(rg, "上次");
         root.addView(rg);
+        final RadioButton[] voiceRbs = {rbAcc, rbOrig, rbLast};
         String vdef = sp.getString(KEY_VOICE_DEFAULT, "last");
-        if ("original".equals(vdef)) rbOrig.setChecked(true);
-        else if ("accompaniment".equals(vdef)) rbAcc.setChecked(true);
-        else rbLast.setChecked(true);
+        final int[] voiceSel = {"original".equals(vdef) ? 1 : ("accompaniment".equals(vdef) ? 0 : 2)};
+        selectOnly(voiceRbs, voiceSel[0]);
 
         // 播放模式：固定 HLS + Media3(ExoPlayer)，不再提供「直连/VLC」选项
 
@@ -1936,11 +1945,12 @@ public class MainActivity extends AppCompatActivity {
         }
         root.addView(rgIdle);
         int curIdle = sp.getInt(KEY_RANDOM_IDLE_MIN, RANDOM_IDLE_DEFAULT_MIN);
-        int idleIdx = 2; // 默认 30 分钟
+        int idleIdxInit = 2; // 默认 30 分钟
         for (int i = 0; i < idleOptions.length; i++) {
-            if (idleOptions[i] == curIdle) idleIdx = i;
+            if (idleOptions[i] == curIdle) idleIdxInit = i;
         }
-        idleRbs[idleIdx].setChecked(true);
+        final int[] idleSel = {idleIdxInit};
+        selectOnly(idleRbs, idleSel[0]);
         rgIdle.setOnCheckedChangeListener(paint);
         paint.onCheckedChanged(rgIdle, rgIdle.getCheckedRadioButtonId());
 
@@ -1963,9 +1973,29 @@ public class MainActivity extends AppCompatActivity {
         for (int i = 0; i < uiOptions.length; i++) {
             if (uiOptions[i] == oldUiBlockDp) uiIdx = i;
         }
-        uiRbs[uiIdx].setChecked(true);
+        final int[] uiSel = {uiIdx};
+        selectOnly(uiRbs, uiSel[0]);
         rgUi.setOnCheckedChangeListener(paint);
         paint.onCheckedChanged(rgUi, rgUi.getCheckedRadioButtonId());
+
+        // 部分低版本/定制 ROM 的 RadioGroup 代码动态 addView 后互斥失效（多个同时 checked），
+        // 这里显式用唯一选中索引接管点击，保证「点哪个就只有哪个选中，保存就用哪个」。
+        final RadioGroup[] allGroups = {rg, rgIdle, rgUi};
+        final RadioButton[][] allRbs = {voiceRbs, idleRbs, uiRbs};
+        final int[][] allSels = {voiceSel, idleSel, uiSel};
+        for (int g = 0; g < allGroups.length; g++) {
+            final RadioGroup grp = allGroups[g];
+            final RadioButton[] arr = allRbs[g];
+            final int[] sel = allSels[g];
+            for (int i = 0; i < arr.length; i++) {
+                final int idx = i;
+                arr[i].setOnClickListener(v -> {
+                    selectOnly(arr, idx);
+                    sel[0] = idx;
+                    paint.onCheckedChanged(grp, arr[idx].getId());
+                });
+            }
+        }
 
         // 单选焦点反馈：遥控光标移动时白色高亮框跟随（TV 遥控操作，光标可见）
         android.view.View.OnFocusChangeListener focusPaint = (v, has) -> {
@@ -2024,17 +2054,9 @@ public class MainActivity extends AppCompatActivity {
                     } else if (!pInAddr.isEmpty()) {
                         if (!pInAddr.equals(etPort.getText().toString().trim())) etPort.setText(pInAddr);
                     }
-                    int rid = rg.getCheckedRadioButtonId();
-                    String vd = rid == rbAcc.getId() ? "accompaniment"
-                            : rid == rbOrig.getId() ? "original" : "last";
-                    int idleVal = idleOptions[0];
-                    for (int i = 0; i < idleRbs.length; i++) {
-                        if (idleRbs[i].isChecked()) idleVal = idleOptions[i];
-                    }
-                    int newUiBlockDp = oldUiBlockDp;
-                    for (int i = 0; i < uiRbs.length; i++) {
-                        if (uiRbs[i].isChecked()) newUiBlockDp = uiOptions[i];
-                    }
+                    String vd = voiceSel[0] == 0 ? "accompaniment" : (voiceSel[0] == 1 ? "original" : "last");
+                    int idleVal = idleOptions[idleSel[0]];
+                    int newUiBlockDp = uiOptions[uiSel[0]];
                     sp.edit()
                             .putString(KEY_VOICE_DEFAULT, vd)
                             .putString(KEY_PLAY_MODE, "hls")
@@ -2302,8 +2324,18 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** 设置页单选项：统一配色、内边距与间距（遥控焦点的 3dp 描边不会被裁切、相邻项不粘连）。 */
+    /** 组内只允许 idx 一项处于 checked（绕开部分 ROM RadioGroup 互斥失效）。 */
+    private static void selectOnly(RadioButton[] rbs, int idx) {
+        for (int i = 0; i < rbs.length; i++) {
+            rbs[i].setChecked(i == idx);
+        }
+    }
+
     private RadioButton newOption(RadioGroup g, String label) {
         RadioButton rb = new RadioButton(this);
+        // 代码动态 addView 的 RadioButton 默认 id 都是 NO_ID(-1)，低版本 RadioGroup 不会自动分配 id，
+        // 会导致单选互斥失效（多个同时 checked、保存取到最后一项）。必须显式分配唯一 id。
+        rb.setId(android.view.View.generateViewId());
         rb.setText(label);
         rb.setTextColor(Color.WHITE);
         rb.setButtonDrawable(R.drawable.radio_btn);

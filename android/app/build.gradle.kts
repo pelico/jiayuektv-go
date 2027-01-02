@@ -10,8 +10,8 @@ android {
         applicationId = "com.chuanwen.jiayuektv"
         minSdk = 21
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.2.1" //
+        versionCode = 13
+        versionName = "1.2.2" //
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
