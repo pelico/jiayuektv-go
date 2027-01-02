@@ -288,12 +288,17 @@ public class VoiceSink {
                 if (Api.base != null && !Api.base.isEmpty() && listener != null) {
                     JSONObject o = new JSONObject();
                     o.put("port", port);
-                    o.put("song_id", listener.songId());
-                    o.put("track", listener.track());
-                    o.put("position_ms", listener.positionMs());
-                    Api.post("/api/voice/sink", o);
+                    try { o.put("song_id", listener.songId()); } catch (Exception e) { o.put("song_id", 0); }
+                    try { o.put("track", listener.track()); } catch (Exception e) { o.put("track", 0); }
+                    try { o.put("position_ms", listener.positionMs()); } catch (Exception e) {
+                        Log.w(TAG, "读取播放进度失败，本次按 0 上报", e);
+                        o.put("position_ms", 0);
+                    }
+                    Api.HttpResult r = Api.post("/api/voice/sink", o);
+                    if (r.code >= 400) Log.w(TAG, "话筒心跳失败 HTTP " + r.code + ": " + r.body);
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                Log.w(TAG, "话筒心跳异常: " + e);
             }
             try { Thread.sleep(4000); } catch (InterruptedException ignored) { return; }
         }

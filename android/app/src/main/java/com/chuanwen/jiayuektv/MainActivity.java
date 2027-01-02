@@ -212,6 +212,7 @@ public class MainActivity extends AppCompatActivity {
     // 直连当前流相对歌曲的起始偏移（ms）：start 续播后播放器位置从 0 重计，
     // 歌曲真实位置 = currentStreamOffsetMs + core.getPosition()，切音轨时累计。
     private volatile long currentStreamOffsetMs = 0;
+    private volatile long cachedPositionMs = 0;
     private String nowPlaying = "";
     private String nowArtist = "";
     private String nextSong = "";
@@ -1426,8 +1427,28 @@ public class MainActivity extends AppCompatActivity {
         voiceSink = new VoiceSink(new VoiceSink.Listener() {
             @Override public long songId() { return playingSongId; }
             @Override public long positionMs() {
-                long p = currentStreamOffsetMs + (core != null ? core.getPosition() : 0);
-                return Math.max(0, p);
+                // Media3 getCurrentPosition() 必须在主线程调用，切到主线程查询（失败回退最近值）。
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    try {
+                        long p = currentStreamOffsetMs + (core != null ? core.getPosition() : 0);
+                        cachedPositionMs = Math.max(0, p);
+                    } catch (Exception ignored) {}
+                    return cachedPositionMs;
+                }
+                final long[] out = {cachedPositionMs};
+                final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            long p = currentStreamOffsetMs + (core != null ? core.getPosition() : 0);
+                            cachedPositionMs = Math.max(0, p);
+                            out[0] = cachedPositionMs;
+                        } catch (Exception ignored) {}
+                        latch.countDown();
+                    }
+                });
+                try { latch.await(300, java.util.concurrent.TimeUnit.MILLISECONDS); } catch (Exception ignored) {}
+                return out[0];
             }
             @Override public int track() { return voiceOriginal ? 0 : 1; }
             @Override public void onMicCount(int activeMics) {
